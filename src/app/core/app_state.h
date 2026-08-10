@@ -6,10 +6,6 @@
 extern Adafruit_GC9A01A display;
 extern GFXcanvas1 canvas;
 
-extern WebServer server;
-extern DNSServer dnsServer;
-extern bool isWebUploadMode;
-
 extern String folderList[20];
 extern int folderCount;
 

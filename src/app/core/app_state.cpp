@@ -3,10 +3,6 @@
 Adafruit_GC9A01A display(TFT_CS, TFT_DC, TFT_RST);
 GFXcanvas1 canvas(SCREEN_WIDTH, SCREEN_HEIGHT);
 
-WebServer server(80);
-DNSServer dnsServer;
-bool isWebUploadMode = false;
-
 String folderList[20];
 int folderCount = 0;
 
@@ -17,14 +13,15 @@ String mainMenuList[] = {
     "Sytm Info",
     "Tampilkan Media",
     "Wifi Scan",
-    "Up Media",
+    "Up Media (BLE)",
     "Spotify Remote",
     "Chat MQTT",
     "Settings",
     "Format SD",
-    "Reset System"
+    "Reset System",
+    "Test UI"
 };
-int mainMenuCount = 10;
+int mainMenuCount = 11;
 
 String wifiList[20];
 int wifiCount = 0;

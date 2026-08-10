@@ -9,15 +9,12 @@
 #include <FS.h>
 #include <SdFat.h>
 #include <WiFi.h>
-#include <DNSServer.h>
-#include <WebServer.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_GC9A01A.h>
 #include <lvgl.h>
 #include <Fonts/FreeSansBold12pt7b.h>
 #include <esp_heap_caps.h>
 #include <esp_wifi.h>
-#include <ESPmDNS.h>
 #include <AnimatedGIF.h>
 #include <Preferences.h>
 

@@ -1,6 +1,10 @@
 #include "SpotifyRemote.h"
 #include <NimBLEDevice.h>
 #include <WiFi.h>
+#include <Preferences.h>
+#include <SD.h>
+#include <FS.h>
+#include <esp_heap_caps.h>
 
 #define SCREEN_W   240
 #define SCREEN_H   240
@@ -19,11 +23,27 @@
 #define CHR_LYRIC_PREV    "12345678-1234-1234-1234-1234567890b1"
 #define CHR_LYRIC_ACTIVE  "12345678-1234-1234-1234-1234567890b2"
 #define CHR_LYRIC_NEXT    "12345678-1234-1234-1234-1234567890b3"
+#define CHR_DEV_NAME      "12345678-1234-1234-1234-1234567890c1"
+#define CHR_SYS_INFO      "12345678-1234-1234-1234-1234567890c2"
+#define CHR_FILE_CMD      "12345678-1234-1234-1234-1234567890c3"
 
-// ─── BLE objects ─────────────────────────────────────────────
+#define MEDIA_SVC_UUID    "12345678-1234-1234-1234-1234567890f0"
+#define CHR_MEDIA_START   "12345678-1234-1234-1234-1234567890f1"
+#define CHR_MEDIA_DATA    "12345678-1234-1234-1234-1234567890f2"
+#define CHR_MEDIA_END     "12345678-1234-1234-1234-1234567890f3"
+
+// ─── BLE objects & state ─────────────────────────────────────
 static NimBLEServer*         bleServer      = nullptr;
 static NimBLECharacteristic* chrControl     = nullptr;
 static bool bleConnected = false;
+static String currentDeviceName = "Moocchi esp";
+
+// ─── Media receive state ─────────────────────────────────────
+static bool receivingMedia = false;
+static File mediaFile;
+static uint32_t mediaTotalBytes = 0;
+static uint32_t mediaReceivedBytes = 0;
+static String mediaFileName = "";
 
 // ─── Player state ────────────────────────────────────────────
 static char     songTitle[64]  = "No Track";
@@ -147,21 +167,146 @@ class LyricNextCallback : public NimBLECharacteristicCallbacks {
   }
 };
 
-void SpotifyRemoteClass::begin() {
-  // To prevent abort() when switching from WiFi to BLE on ESP32-S3:
-  // We must ensure WiFi is properly disconnected and we yield so 
-  // the network stack is cleaned up before BLE controller init.
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
-  delay(100);
+class DevNameCallback : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* pChr) override {
+    std::string val = pChr->getValue();
+    if (val.length() > 0) {
+      String newName = String(val.c_str());
+      newName.trim();
+      if (newName.length() > 24) newName = newName.substring(0, 24);
+      if (newName.length() > 0) {
+        Preferences prefs;
+        prefs.begin("ble_cfg", false);
+        prefs.putString("bt_name", newName);
+        prefs.end();
+        currentDeviceName = newName;
+        Serial.printf("[BLE] DevName changed to '%s', restarting ESP in 1.5s...\n", newName.c_str());
+        xTaskCreate([](void* arg){
+          delay(1500);
+          ESP.restart();
+        }, "restart_task", 2048, NULL, 5, NULL);
+      }
+    }
+  }
+};
 
-  NimBLEDevice::init("Spotfy-ESP32");
-  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
-  
+class SysInfoCallback : public NimBLECharacteristicCallbacks {
+  void onRead(NimBLECharacteristic* pChr) override {
+    double totalMb = (double)SD.totalBytes() / (1024.0 * 1024.0);
+    double usedMb  = (double)SD.usedBytes() / (1024.0 * 1024.0);
+    double freeMb  = totalMb - usedMb;
+    double ramTotalKb = (double)ESP.getHeapSize() / 1024.0;
+    double ramFreeKb  = (double)ESP.getFreeHeap() / 1024.0;
+    double tempC = temperatureRead();
+
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "{\"fs_total_mb\":%.1f,\"fs_used_mb\":%.1f,\"fs_free_mb\":%.1f,\"ram_total_kb\":%.1f,\"ram_free_kb\":%.1f,\"temp_c\":%.1f}",
+             totalMb, usedMb, freeMb, ramTotalKb, ramFreeKb, tempC);
+    
+    // Convert to std::string so NimBLE only sends the actual text length
+    // instead of sending the entire 256-byte array (which includes memory junk).
+    pChr->setValue(std::string(buf));
+  }
+};
+
+class FileCmdCallback : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* pChr) override {
+    String cmd = String(pChr->getValue().c_str());
+    if (cmd == "LIST") {
+      File root = SD.open("/");
+      if (root && root.isDirectory()) {
+        File file = root.openNextFile();
+        while (file) {
+          String name = String(file.name());
+          if (name.startsWith("/")) name = name.substring(1);
+          String isDirFlag = file.isDirectory() ? "1" : "0";
+          String entry = name + "|" + String(file.size()) + "|" + isDirFlag;
+          pChr->setValue(std::string(entry.c_str()));
+          pChr->notify();
+          delay(15); // Beri waktu BLE mengirim notifikasi
+          file = root.openNextFile();
+        }
+      }
+      pChr->setValue(std::string("[END]"));
+      pChr->notify();
+    } else if (cmd.startsWith("DEL|")) {
+      String filename = cmd.substring(4);
+      if (!filename.startsWith("/")) filename = "/" + filename;
+      if (SD.remove(filename)) {
+        pChr->setValue(std::string("[OK]"));
+      } else {
+        pChr->setValue(std::string("[ERR]"));
+      }
+      pChr->notify();
+    }
+  }
+};
+
+class MediaStartCallback : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* pChr) override {
+    std::string val = pChr->getValue();
+    String info = String(val.c_str());
+    int comma = info.indexOf(',');
+    if (comma != -1) {
+      mediaFileName = info.substring(0, comma);
+      mediaTotalBytes = info.substring(comma + 1).toInt();
+      if (!mediaFileName.startsWith("/")) mediaFileName = "/" + mediaFileName;
+      if (SD.exists(mediaFileName)) SD.remove(mediaFileName);
+      mediaFile = SD.open(mediaFileName, FILE_WRITE);
+      if (mediaFile) {
+        receivingMedia = true;
+        mediaReceivedBytes = 0;
+        Serial.printf("[BLE Media] Start file: %s (size: %u)\n", mediaFileName.c_str(), mediaTotalBytes);
+      } else {
+        Serial.printf("[BLE Media] Failed to open %s for write!\n", mediaFileName.c_str());
+      }
+    }
+  }
+};
+
+class MediaDataCallback : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* pChr) override {
+    if (receivingMedia && mediaFile) {
+      const uint8_t* data = (const uint8_t*)pChr->getValue().data();
+      size_t len = pChr->getValue().length();
+      mediaFile.write(data, len);
+      mediaReceivedBytes += len;
+    }
+  }
+};
+
+class MediaEndCallback : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* pChr) override {
+    if (receivingMedia && mediaFile) {
+      mediaFile.close();
+      const uint8_t* data = (const uint8_t*)pChr->getValue().data();
+      if (pChr->getValue().length() > 0 && data[0] == 1) {
+        Serial.printf("[BLE Media] Canceled file: %s\n", mediaFileName.c_str());
+        if (SD.exists(mediaFileName)) SD.remove(mediaFileName);
+        mediaFileName = "CANCELED";
+      } else {
+        Serial.printf("[BLE Media] Finished file: %s (%u bytes)\n", mediaFileName.c_str(), mediaReceivedBytes);
+        mediaFileName = "SELESAI";
+      }
+      receivingMedia = false;
+    }
+  }
+};
+
+void SpotifyRemoteClass::begin() {
   if (bleServer != nullptr) {
       NimBLEDevice::getAdvertising()->start();
       return;
   }
+
+  Preferences prefs;
+  prefs.begin("ble_cfg", true);
+  currentDeviceName = prefs.getString("bt_name", "Moocchi esp");
+  prefs.end();
+
+  NimBLEDevice::init(currentDeviceName.c_str());
+  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
   
   bleServer = NimBLEDevice::createServer();
   bleServer->setCallbacks(new ServerCallbacks());
@@ -187,23 +332,36 @@ void SpotifyRemoteClass::begin() {
   chrLyricA->setCallbacks(new LyricActiveCallback());
   auto chrLyricN = pSvc->createCharacteristic(CHR_LYRIC_NEXT, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   chrLyricN->setCallbacks(new LyricNextCallback());
+  
+  auto chrDevName = pSvc->createCharacteristic(CHR_DEV_NAME, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  chrDevName->setCallbacks(new DevNameCallback());
+  auto chrSysInfo = pSvc->createCharacteristic(CHR_SYS_INFO, NIMBLE_PROPERTY::READ);
+  chrSysInfo->setCallbacks(new SysInfoCallback());
+  auto chrFileCmd = pSvc->createCharacteristic(CHR_FILE_CMD, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::NOTIFY);
+  chrFileCmd->setCallbacks(new FileCmdCallback());
 
   pSvc->start();
   
+  NimBLEService* pMediaSvc = bleServer->createService(MEDIA_SVC_UUID);
+  auto chrMStart = pMediaSvc->createCharacteristic(CHR_MEDIA_START, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  chrMStart->setCallbacks(new MediaStartCallback());
+  auto chrMData = pMediaSvc->createCharacteristic(CHR_MEDIA_DATA, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  chrMData->setCallbacks(new MediaDataCallback());
+  auto chrMEnd = pMediaSvc->createCharacteristic(CHR_MEDIA_END, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  chrMEnd->setCallbacks(new MediaEndCallback());
+  pMediaSvc->start();
+
   NimBLEAdvertising* pAdv = NimBLEDevice::getAdvertising();
   pAdv->addServiceUUID(SVC_UUID);
+  pAdv->addServiceUUID(MEDIA_SVC_UUID);
   pAdv->setScanResponse(true);
   pAdv->start();
+  Serial.printf("BLE Server started with name: %s\n", currentDeviceName.c_str());
 }
 
 void SpotifyRemoteClass::end() {
-  if (bleServer != nullptr) {
-    NimBLEDevice::getAdvertising()->stop();
-    NimBLEDevice::deinit(true);
-    bleServer = nullptr;
-    bleConnected = false;
-    Serial.println("SpotifyRemote: BLE de-initialized for WiFi coexistence.");
-  }
+  // BLE stays Always-On in background!
+  Serial.println("SpotifyRemote: BLE stays Always-On in background.");
 }
 
 static void drawPlayerUI(Adafruit_GFX* display) {
@@ -453,11 +611,89 @@ bool SpotifyRemoteClass::update(int btnAction, Adafruit_GFX* display) {
   static unsigned long lastDraw = 0;
   if (now - lastDraw >= 16) {
     lastDraw = now;
-    if (currentView == VIEW_LYRICS) drawLyricsUI(display);
-    else drawPlayerUI(display);
+    if (receivingMedia) {
+      display->fillScreen(COLOR_BG);
+      display->setTextSize(1);
+      display->setTextColor(COLOR_FG);
+      display->setCursor(20, 80);
+      display->print("MENERIMA MEDIA...");
+      display->setCursor(20, 105);
+      display->print(mediaFileName);
+
+      int prog = getMediaProgress();
+      int barW = 180, barX = 30, barY = 140, barH = 12;
+      display->drawRect(barX, barY, barW, barH, COLOR_FG);
+      int fillW = (int)((prog * barW) / 100);
+      if (fillW > 0) display->fillRect(barX, barY, fillW, barH, COLOR_FG);
+
+      display->setCursor(100, 165);
+      display->printf("%d%%", prog);
+    } else if (currentView == VIEW_LYRICS) {
+      drawLyricsUI(display);
+    } else {
+      drawPlayerUI(display);
+    }
     return true;
   }
   return false;
 }
 
+bool SpotifyRemoteClass::isConnected() {
+  return bleConnected;
+}
+
+String SpotifyRemoteClass::getDeviceName() {
+  return currentDeviceName;
+}
+
+bool SpotifyRemoteClass::isReceivingMedia() {
+  return receivingMedia;
+}
+
+int SpotifyRemoteClass::getMediaProgress() {
+  if (mediaTotalBytes == 0) return 0;
+  return (int)((mediaReceivedBytes * 100) / mediaTotalBytes);
+}
+
+void SpotifyRemoteClass::drawBleStatusScreen(Adafruit_GFX* display) {
+  display->fillScreen(COLOR_BG);
+  display->setTextWrap(false);
+  
+  display->setTextColor(COLOR_FG);
+  display->setTextSize(1);
+  int w = strlen("BLE READY STATUS") * 6;
+  display->setCursor((SCREEN_W - w) / 2, 20);
+  display->print("BLE READY STATUS");
+  display->drawLine(20, 32, SCREEN_W - 20, 32, COLOR_FG);
+
+  display->setTextSize(2);
+  int nw = currentDeviceName.length() * 12;
+  int nx = (SCREEN_W - nw) / 2;
+  if (nx < 5) nx = 5;
+  display->setCursor(nx, 60);
+  display->print(currentDeviceName);
+
+  display->setTextSize(1);
+  String stat = bleConnected ? "[ TERHUBUNG ]" : "[ MENUNGGU HP ]";
+  int sw = stat.length() * 6;
+  display->setCursor((SCREEN_W - sw) / 2, 100);
+  display->print(stat);
+
+  String inst = "Kirim media via App!";
+  if (receivingMedia) {
+    inst = "Receiving: " + String(getMediaProgress()) + "%";
+  } else if (mediaFileName == "CANCELED") {
+    inst = "Upload Batal!";
+  } else if (mediaFileName == "SELESAI") {
+    inst = "Upload Berhasil!";
+  }
+  int iw = inst.length() * 6;
+  display->setCursor((SCREEN_W - iw) / 2, 140);
+  display->print(inst);
+
+  display->setCursor(20, 190);
+  display->print("Tekan tombol u/ kembali");
+}
+
 SpotifyRemoteClass SpotifyRemote;
+

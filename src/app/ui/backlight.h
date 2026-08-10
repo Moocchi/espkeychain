@@ -22,6 +22,8 @@ void setBrightness(uint8_t level);
 // Call this every loop iteration — auto-dims after timeout
 void backlightUpdate();
 
+bool isBacklightDimmed();
+
 // Call this whenever touch/button input is detected to wake backlight
 void backlightWake();
 

@@ -57,6 +57,10 @@ void backlightWake() {
     }
 }
 
+bool isBacklightDimmed() {
+    return isDimmed;
+}
+
 void backlightUpdate() {
     uint32_t now = millis();
 

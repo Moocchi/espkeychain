@@ -5,12 +5,13 @@
 #include "../ui/backlight.h"
 #include <PubSubClient.h>
 #include <Preferences.h>
+#include <WiFiClientSecure.h>
 
-const char* mqtt_server = "broker.emqx.io";
+const char* mqtt_server = "d1d260ec6a54478ca403c65e56c4788a.s1.eu.hivemq.cloud";
 const char* mqtt_topic_rx = "esp32s3/ganci/chat/rx";
 const char* mqtt_topic_tx = "esp32s3/ganci/chat/tx";
 
-WiFiClient espClient;
+WiFiClientSecure espClient;
 PubSubClient mqttClient(espClient);
 
 static String lastMsgIn = "-";
@@ -30,7 +31,8 @@ static void reconnectMqtt() {
     if (!mqttClient.connected() && WiFi.status() == WL_CONNECTED) {
         String clientId = "ESP32S3Client-";
         clientId += String(random(0xffff), HEX);
-        if (mqttClient.connect(clientId.c_str())) {
+        // Connect to HiveMQ with Username and Password
+        if (mqttClient.connect(clientId.c_str(), "Moocchi", "pA090505")) {
             mqttClient.subscribe(mqtt_topic_rx);
         }
     }
@@ -89,7 +91,8 @@ void runMqttChat() {
         return;
     }
 
-    mqttClient.setServer(mqtt_server, 1883);
+    espClient.setInsecure(); // Sangat penting agar ESP32 tidak perlu verifikasi sertifikat SSL yang memakan RAM
+    mqttClient.setServer(mqtt_server, 8883); // Port khusus SSL/TLS
     mqttClient.setCallback(mqttCallback);
 
     exitChat = false;

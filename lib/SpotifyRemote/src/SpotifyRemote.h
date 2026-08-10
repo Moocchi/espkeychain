@@ -15,6 +15,15 @@ public:
     // Returns true if the screen was redrawn and needs flush (e.g. canvasDisplay).
     // btnAction: 0=none, 1=single tap, 2=double tap
     bool update(int btnAction, Adafruit_GFX* display);
+    
+    // BLE Status & Info
+    bool isConnected();
+    String getDeviceName();
+    bool isReceivingMedia();
+    int getMediaProgress();
+    
+    // Draw BLE status screen (used for Up Media / BLE Ready screen)
+    void drawBleStatusScreen(Adafruit_GFX* display);
 };
 
 extern SpotifyRemoteClass SpotifyRemote;

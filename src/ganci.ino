@@ -5,11 +5,28 @@
 #include "app/media/media_bin.h"
 #include "app/media/media_gif.h"
 #include "app/clock/clock_lvgl.h"
-#include "app/net/web_uploader.h"
 #include "app/ui/backlight.h"
 #include "app/chat/mqtt_chat.h"
 #include "app/net/ntp_time.h"
+#include "app/ui/test_ui.h"
 #include "SpotifyRemote.h"
+
+bool performRealFormat() {
+    Serial.println("[SD] Formatting SD card...");
+    SD.end();
+    delay(200);
+    SdFat sd;
+    bool res = sd.format(&Serial);
+    if (!res) {
+        if (sd.begin(SD_CS, SD_SCK_MHZ(16))) {
+            res = sd.format(&Serial);
+        }
+    }
+    Serial.printf("[SD] Format result: %d\n", res);
+    delay(200);
+    SD.begin(SD_CS, SPI, 40000000);
+    return res;
+}
 
 void setup() {
     Serial.begin(115200);
@@ -92,6 +109,9 @@ void setup() {
     // Initialize backlight PWM AFTER SPI + SD card are fully stable
     backlightInit();
 
+    // Initialize Always-On BLE Server
+    SpotifyRemote.begin();
+
     listFolders();
     drawMenu();
 
@@ -100,16 +120,8 @@ void setup() {
 
 void loop() {
     // Auto-dim backlight after idle timeout
-    backlightUpdate();
-
-    // ============================================================
-    // AUTO-SYNC NTP: Non-blocking 3-state machine
-    //   State 0 = IDLE (tunggu interval)
-    //   State 1 = CONNECTING (tunggu WiFi konek)
-    //   State 2 = NTP_WAIT (tunggu NTP terset di RTC)
-    // Tidak ada delay() atau while() — berjalan di setiap iterasi loop
-    // ============================================================
-
+    // Auto-sync NTP state machine doesn't block
+    static bool wasReceivingMedia = false;
     bool nextTriggered = false;
     bool enterTriggered = false;
     bool holdTriggered = readButtonHeld();
@@ -120,6 +132,15 @@ void loop() {
     } else if (btn == 2) {
         enterTriggered = true;
     }
+
+    if (SpotifyRemote.isReceivingMedia() && !wasReceivingMedia) {
+        wasReceivingMedia = true;
+        menuState = 0;
+        menuIndex = 4;
+        enterTriggered = true; // Force enter BLE Status Screen
+        backlightWake();
+    }
+    wasReceivingMedia = SpotifyRemote.isReceivingMedia();
 
     if (nextTriggered) {
         if (menuState == 0) {
@@ -190,18 +211,37 @@ void loop() {
                 menuIndex = 0; // reset kursor
                 drawMenu();
             } else if (menuIndex == 4) {
-                // Mode Web Uploader Access Point (Up Media)
-                runMediaUploaderServer();
-
-                // Kembali ke main menu setelah web server dihentikan
+                // Mode BLE Status (Up Media) - Double Buffered & State Controlled to prevent flicker
+                GFXcanvas16* statusCanvas = new GFXcanvas16(240, 240);
+                bool lastConn = !SpotifyRemote.isConnected();
+                bool lastRecv = !SpotifyRemote.isReceivingMedia();
+                int lastProg = -1;
+                display.fillScreen(GC9A01A_BLACK);
+                while (true) {
+                    backlightUpdate();
+                    if (readButtonHeld() || readButtonState() != 0) break;
+                    
+                    bool currConn = SpotifyRemote.isConnected();
+                    bool currRecv = SpotifyRemote.isReceivingMedia();
+                    int currProg = SpotifyRemote.getMediaProgress();
+                    
+                    if (currConn != lastConn || currRecv != lastRecv || currProg != lastProg) {
+                        lastConn = currConn;
+                        lastRecv = currRecv;
+                        lastProg = currProg;
+                        SpotifyRemote.drawBleStatusScreen(statusCanvas);
+                        display.drawRGBBitmap(0, 0, statusCanvas->getBuffer(), 240, 240);
+                    }
+                    delay(50);
+                    yield();
+                }
+                delete statusCanvas;
+                display.fillScreen(GC9A01A_BLACK);
                 menuState = 0;
                 menuIndex = 0;
                 drawMenu();
             } else if (menuIndex == 5) {
                 // Spotify Remote - 240x240 Double Buffered to prevent flicker
-                SpotifyRemote.begin();
-
-                // Allocate 115KB canvas in PSRAM
                 GFXcanvas16* spotifyCanvas = new GFXcanvas16(240, 240);
 
                 display.fillScreen(GC9A01A_BLACK);
@@ -210,14 +250,11 @@ void loop() {
                     if (readButtonHeld()) break;
                     int spotifyBtn = readButtonState();
                     if (SpotifyRemote.update(spotifyBtn, spotifyCanvas)) {
-                        // Push the entire 240x240 canvas to screen at once to eliminate flicker
                         display.drawRGBBitmap(0, 0, spotifyCanvas->getBuffer(), 240, 240);
                     }
                     yield();
                 }
-                delete spotifyCanvas; // Free memory
-
-                SpotifyRemote.end(); // Stop BLE Server and Advertising
+                delete spotifyCanvas;
 
                 display.fillScreen(GC9A01A_BLACK);
                 menuState = 0;
@@ -306,12 +343,16 @@ void loop() {
                 delay(1000);
 
                 // Clear RTC Time before rebooting so it doesn't retain corrupted time
-                struct timeval tv;
-                tv.tv_sec = 0;
-                tv.tv_usec = 0;
-                settimeofday(&tv, NULL);
-
+                canvas.setCursor(0, 45);
+                canvas.println("Wait...");
+                canvasDisplay();
+                delay(2000);
                 ESP.restart();
+            } else if (menuIndex == 10) {
+                // Test UI
+                runTestUI();
+                display.fillScreen(GC9A01A_BLACK);
+                drawMenu();
             }
         } else if (menuState == 2) {
             // FPS menu untuk GIF atau folder animasi frameXXXX.bin/qoi
