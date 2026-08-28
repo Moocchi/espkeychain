@@ -3,6 +3,8 @@
 #include "../input/input.h"
 #include "backlight.h"
 #include <Preferences.h>
+#include <WiFi.h>
+#include "SpotifyRemote.h"
 
 static uint16_t canvasColors[SCREEN_WIDTH * SCREEN_HEIGHT];
 
@@ -36,23 +38,6 @@ void drawMenu() {
         canvas.setCursor((SCREEN_WIDTH - w) / 2, 0);
         canvas.println(title);
 
-        // WiFi On-Demand Indicator (shows if we have saved credentials)
-        Preferences prefs;
-        prefs.begin("sys", true); // read-only
-        bool wifiReady = prefs.getBool("wifi_ready", false);
-        prefs.end();
-
-        if (wifiReady) {
-            // Draw a visible WiFi icon (3 nested arcs using pixels or simple shapes)
-            int wx = SCREEN_WIDTH - 15;
-            int wy = 5;
-            canvas.drawCircle(wx, wy, 1, 1);
-            canvas.drawCircle(wx, wy, 4, 1);
-            canvas.drawCircle(wx, wy, 7, 1);
-            // Optional: draw a text instead to be clearly visible
-            // canvas.setCursor(wx - 2, wy + 2);
-            // canvas.print("W");
-        }
 
         int startObj = menuIndex - 4;
         if (startObj < 0) startObj = 0;
@@ -156,13 +141,43 @@ void drawMenu() {
         canvas.print("s");
         if (menuState == 5 && menuIndex == 1) canvas.print("]");
 
-        canvas.setCursor(0, 45);
-        if (menuState == 5) {
-            canvas.println("1x: Ubah | Hold: Save");
+        canvas.setCursor(0, 35);
+        if (menuIndex == 2) canvas.print("> ");
+        else canvas.print("  ");
+        canvas.print("WiFi: ");
+        if (WiFi.status() == WL_CONNECTED) {
+            String ss = WiFi.SSID();
+            if (ss.length() > 9) ss = ss.substring(0, 9) + "..";
+            canvas.print("["); canvas.print(ss); canvas.print("]");
         } else {
-            canvas.println("1x: Pindah | 2x: Edit");
-            canvas.setCursor(0, 55);
-            canvas.println("Hold: Back");
+            Preferences prefs;
+            prefs.begin("sys", true);
+            String savedSSID = prefs.getString("wifi_ssid", "");
+            prefs.end();
+            if (savedSSID.length() > 0) {
+                if (savedSSID.length() > 9) savedSSID = savedSSID.substring(0, 9) + "..";
+                canvas.print("["); canvas.print(savedSSID); canvas.print("]");
+            } else {
+                canvas.print("[Not Conn]");
+            }
+        }
+        canvas.print(" >");
+
+        canvas.setCursor(0, 45);
+        if (menuIndex == 3) canvas.print("> ");
+        else canvas.print("  ");
+        canvas.print("BT: ");
+        if (SpotifyRemote.isConnected()) {
+            canvas.print("[Connected] >");
+        } else {
+            canvas.print("[Not Conn] >");
+        }
+
+        canvas.setCursor(0, 55);
+        if (menuState == 5) {
+            canvas.println("1x:Ubah|Hold:Save");
+        } else {
+            canvas.println("1x:Pindah|2x:Edit");
         }
     }
 

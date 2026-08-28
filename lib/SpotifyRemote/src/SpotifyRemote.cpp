@@ -213,23 +213,34 @@ class SysInfoCallback : public NimBLECharacteristicCallbacks {
 class FileCmdCallback : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* pChr) override {
     String cmd = String(pChr->getValue().c_str());
+    Serial.printf("[BLE] FileCmd onWrite raw: '%s'\n", cmd.c_str());
+    cmd.trim();
     if (cmd == "LIST") {
+      Serial.println("[BLE] LIST command received");
       File root = SD.open("/");
-      if (root && root.isDirectory()) {
+      if (root) {
+        Serial.println("[BLE] Root opened successfully");
         File file = root.openNextFile();
+        int count = 0;
         while (file) {
           String name = String(file.name());
           if (name.startsWith("/")) name = name.substring(1);
           String isDirFlag = file.isDirectory() ? "1" : "0";
           String entry = name + "|" + String(file.size()) + "|" + isDirFlag;
+          Serial.printf("[BLE] Sending file: %s\n", entry.c_str());
           pChr->setValue(std::string(entry.c_str()));
           pChr->notify();
           delay(15); // Beri waktu BLE mengirim notifikasi
           file = root.openNextFile();
+          count++;
         }
+        Serial.printf("[BLE] Total entries: %d\n", count);
+      } else {
+        Serial.println("[BLE] Failed to open root directory!");
       }
       pChr->setValue(std::string("[END]"));
       pChr->notify();
+      Serial.println("[BLE] Sent [END]");
     } else if (cmd.startsWith("DEL|")) {
       String filename = cmd.substring(4);
       if (!filename.startsWith("/")) filename = "/" + filename;
@@ -247,9 +258,12 @@ class MediaStartCallback : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* pChr) override {
     std::string val = pChr->getValue();
     String info = String(val.c_str());
+    Serial.printf("[BLE] MediaStart onWrite raw: '%s'\n", info.c_str());
+    info.trim();
     int comma = info.indexOf(',');
     if (comma != -1) {
       mediaFileName = info.substring(0, comma);
+      mediaFileName.trim();
       mediaTotalBytes = info.substring(comma + 1).toInt();
       if (!mediaFileName.startsWith("/")) mediaFileName = "/" + mediaFileName;
       if (SD.exists(mediaFileName)) SD.remove(mediaFileName);
@@ -306,6 +320,7 @@ void SpotifyRemoteClass::begin() {
   prefs.end();
 
   NimBLEDevice::init(currentDeviceName.c_str());
+  NimBLEDevice::setMTU(512);
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
   
   bleServer = NimBLEDevice::createServer();
@@ -337,7 +352,7 @@ void SpotifyRemoteClass::begin() {
   chrDevName->setCallbacks(new DevNameCallback());
   auto chrSysInfo = pSvc->createCharacteristic(CHR_SYS_INFO, NIMBLE_PROPERTY::READ);
   chrSysInfo->setCallbacks(new SysInfoCallback());
-  auto chrFileCmd = pSvc->createCharacteristic(CHR_FILE_CMD, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::NOTIFY);
+  auto chrFileCmd = pSvc->createCharacteristic(CHR_FILE_CMD, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::NOTIFY);
   chrFileCmd->setCallbacks(new FileCmdCallback());
 
   pSvc->start();

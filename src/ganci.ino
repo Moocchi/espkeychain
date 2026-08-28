@@ -4,11 +4,7 @@
 #include "app/ui/ui_canvas.h"
 #include "app/media/media_bin.h"
 #include "app/media/media_gif.h"
-#include "app/clock/clock_lvgl.h"
 #include "app/ui/backlight.h"
-#include "app/chat/mqtt_chat.h"
-#include "app/net/ntp_time.h"
-#include "app/ui/test_ui.h"
 #include "SpotifyRemote.h"
 
 bool performRealFormat() {
@@ -26,6 +22,40 @@ bool performRealFormat() {
     delay(200);
     SD.begin(SD_CS, SPI, 40000000);
     return res;
+}
+
+bool connectToNewWiFi(String ssid, String pass) {
+    WiFi.disconnect(true);
+    delay(100);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(ssid.c_str(), pass.c_str());
+
+    int retry = 0;
+    while (WiFi.status() != WL_CONNECTED && retry < 20) {
+        delay(500);
+        Serial.print(".");
+        retry++;
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("\nWiFi terhubung!");
+        Preferences prefs;
+        prefs.begin("sys", false);
+        prefs.putBool("wifi_ready", true);
+        prefs.putString("wifi_ssid", ssid);
+        prefs.putString("wifi_pass", pass);
+        prefs.end();
+        WiFi.disconnect(true);
+        delay(100);
+        WiFi.mode(WIFI_OFF);
+        return true;
+    } else {
+        Serial.println("\nGagal terhubung.");
+        WiFi.disconnect(true);
+        delay(100);
+        WiFi.mode(WIFI_OFF);
+        return false;
+    }
 }
 
 void setup() {
@@ -53,15 +83,6 @@ void setup() {
     setCpuFrequencyMhz(160); // Boost to 160MHz for better stability
     display.setRotation(0);
     display.fillScreen(GC9A01A_BLACK);
-
-    // Initialize LVGL
-    lv_init();
-    lv_display_t * disp = lv_display_create(240, 240);
-    lv_display_set_color_format(disp, LV_COLOR_FORMAT_RGB565);
-    // Allocate 115KB di PSRAM
-    static uint8_t * lv_buf = (uint8_t *)heap_caps_malloc(240 * 240 * 2, MALLOC_CAP_SPIRAM);
-    lv_display_set_buffers(disp, lv_buf, NULL, 240 * 240 * 2, LV_DISPLAY_RENDER_MODE_PARTIAL);
-    lv_display_set_flush_cb(disp, my_disp_flush);
 
     // Re-init SPI bus AFTER display.begin() to restore MISO pin config
     // display.begin() may override SPI settings and drop MISO
@@ -136,7 +157,7 @@ void loop() {
     if (SpotifyRemote.isReceivingMedia() && !wasReceivingMedia) {
         wasReceivingMedia = true;
         menuState = 0;
-        menuIndex = 4;
+        menuIndex = 2;
         enterTriggered = true; // Force enter BLE Status Screen
         backlightWake();
     }
@@ -158,7 +179,7 @@ void loop() {
             if (menuIndex >= wifiCount) menuIndex = 0;
         } else if (menuState == 4) {
             menuIndex++;
-            if (menuIndex >= 2) menuIndex = 0; // 2 settings available
+            if (menuIndex >= 4) menuIndex = 0; // 4 settings available
         } else if (menuState == 5) {
             if (menuIndex == 0) {
                 uint8_t current = getLowBrightnessLevel();
@@ -182,36 +203,17 @@ void loop() {
     if (enterTriggered) {
         if (menuState == 0) {
             if (menuIndex == 0) {
-                // Jam Realtime
-                runRealtimeClock();
-                display.fillScreen(GC9A01A_BLACK);
-                drawMenu();
-            } else if (menuIndex == 1) {
                 // System Info
                 showSystemInfo(true);
                 drawMenu();
-            } else if (menuIndex == 2) {
-                // Play Media -> Masuk menu Folder List dulu sebelum pilih FPS
+            } else if (menuIndex == 1) {
+                // Play Media
                 listFolders();
                 menuState = 1;
                 menuIndex = 0;
                 drawMenu();
-            } else if (menuIndex == 3) {
-                // Scan WiFi (set STA mode dulu, lalu bersihkan cache lama)
-                WiFi.mode(WIFI_STA);
-                WiFi.scanDelete();
-                delay(100);
-                int n = WiFi.scanNetworks();
-                wifiCount = 0;
-                wifiList[wifiCount++] = "[ Back ]";
-                for (int i = 0; i < n && wifiCount < 20; ++i) {
-                    wifiList[wifiCount++] = WiFi.SSID(i);
-                }
-                menuState = 3;
-                menuIndex = 0; // reset kursor
-                drawMenu();
-            } else if (menuIndex == 4) {
-                // Mode BLE Status (Up Media) - Double Buffered & State Controlled to prevent flicker
+            } else if (menuIndex == 2) {
+                // Mode BLE Status (Up Media)
                 GFXcanvas16* statusCanvas = new GFXcanvas16(240, 240);
                 bool lastConn = !SpotifyRemote.isConnected();
                 bool lastRecv = !SpotifyRemote.isReceivingMedia();
@@ -240,13 +242,12 @@ void loop() {
                 menuState = 0;
                 menuIndex = 0;
                 drawMenu();
-            } else if (menuIndex == 5) {
-                // Spotify Remote - 240x240 Double Buffered to prevent flicker
+            } else if (menuIndex == 3) {
+                // Spotify Remote
                 GFXcanvas16* spotifyCanvas = new GFXcanvas16(240, 240);
-
                 display.fillScreen(GC9A01A_BLACK);
                 while (true) {
-                    backlightUpdate(); // Auto-dim backlight
+                    backlightUpdate();
                     if (readButtonHeld()) break;
                     int spotifyBtn = readButtonState();
                     if (SpotifyRemote.update(spotifyBtn, spotifyCanvas)) {
@@ -255,22 +256,16 @@ void loop() {
                     yield();
                 }
                 delete spotifyCanvas;
-
                 display.fillScreen(GC9A01A_BLACK);
                 menuState = 0;
                 menuIndex = 0;
                 drawMenu();
-            } else if (menuIndex == 6) {
-                // Chat MQTT
-                runMqttChat();
-                display.fillScreen(GC9A01A_BLACK);
-                drawMenu();
-            } else if (menuIndex == 7) {
+            } else if (menuIndex == 4) {
                 // Settings
                 menuState = 4;
                 menuIndex = 0;
                 drawMenu();
-            } else if (menuIndex == 8) {
+            } else if (menuIndex == 5) {
                 // Format SD Card
                 canvas.fillScreen(0);
                 canvas.setTextSize(1);
@@ -285,7 +280,6 @@ void loop() {
                 canvas.println("2xKlik=YA 1x=BATAL");
                 canvasDisplay();
 
-                // Tunggu konfirmasi
                 delay(300);
                 bool doFormat = false;
                 while (true) {
@@ -303,7 +297,6 @@ void loop() {
                     canvas.println("Please wait");
                     canvasDisplay();
 
-                    // Melakukan "Real Format" menggunakan SdFat
                     bool ok = performRealFormat();
 
                     canvas.fillScreen(0);
@@ -326,11 +319,10 @@ void loop() {
                     canvasDisplay();
                     delay(3000);
                 }
-
                 menuState = 0;
                 menuIndex = 0;
                 drawMenu();
-            } else if (menuIndex == 9) {
+            } else if (menuIndex == 6) {
                 // Reset System
                 canvas.fillScreen(0);
                 canvas.setTextSize(1);
@@ -348,11 +340,6 @@ void loop() {
                 canvasDisplay();
                 delay(2000);
                 ESP.restart();
-            } else if (menuIndex == 10) {
-                // Test UI
-                runTestUI();
-                display.fillScreen(GC9A01A_BLACK);
-                drawMenu();
             }
         } else if (menuState == 2) {
             // FPS menu untuk GIF atau folder animasi frameXXXX.bin/qoi
@@ -504,8 +491,53 @@ void loop() {
                 drawMenu();
             }
         } else if (menuState == 4) {
-            menuState = 5;
-            drawMenu();
+            if (menuIndex == 2) {
+                // WiFi Settings -> Scan and go to menuState 3
+                canvas.fillScreen(0);
+                int16_t x1, y1; uint16_t w, h;
+                canvas.getTextBounds("Scanning WiFi...", 0, 0, &x1, &y1, &w, &h);
+                canvas.setCursor((SCREEN_WIDTH - w) / 2, 40);
+                canvas.println("Scanning WiFi...");
+                canvasDisplay();
+
+                WiFi.mode(WIFI_STA);
+                WiFi.scanDelete();
+                delay(100);
+                int n = WiFi.scanNetworks();
+                wifiCount = 0;
+                wifiList[wifiCount++] = "[ Back ]";
+                for (int i = 0; i < n && wifiCount < 20; ++i) {
+                    wifiList[wifiCount++] = WiFi.SSID(i);
+                }
+                menuState = 3;
+                menuIndex = 0;
+                drawMenu();
+            } else if (menuIndex == 3) {
+                // BT Settings -> Show message
+                canvas.fillScreen(0);
+                canvas.setTextSize(1);
+                canvas.setTextColor(1);
+                int16_t x1, y1; uint16_t w, h;
+                canvas.getTextBounds("Open from app", 0, 0, &x1, &y1, &w, &h);
+                canvas.setCursor((SCREEN_WIDTH - w) / 2, 40);
+                canvas.println("Open from app");
+                
+                canvas.getTextBounds("to connect to", 0, 0, &x1, &y1, &w, &h);
+                canvas.setCursor((SCREEN_WIDTH - w) / 2, 55);
+                canvas.println("to connect to");
+
+                canvas.getTextBounds("bluetooth", 0, 0, &x1, &y1, &w, &h);
+                canvas.setCursor((SCREEN_WIDTH - w) / 2, 70);
+                canvas.println("bluetooth");
+
+                canvasDisplay();
+                delay(3000);
+                drawMenu();
+            } else {
+                // Edit brightness/dim timer
+                menuState = 5;
+                drawMenu();
+            }
         }
     }
 

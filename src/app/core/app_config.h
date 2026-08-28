@@ -11,7 +11,7 @@
 #include <WiFi.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_GC9A01A.h>
-#include <lvgl.h>
+
 #include <Fonts/FreeSansBold12pt7b.h>
 #include <esp_heap_caps.h>
 #include <esp_wifi.h>
