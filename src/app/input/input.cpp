@@ -4,8 +4,8 @@
 static uint32_t lastClickTime = 0;
 static bool buttonState = !TOUCH_ACTIVE_STATE;
 static bool lastButtonState = !TOUCH_ACTIVE_STATE;
-static const uint32_t DOUBLE_CLICK_GAP = 400;
-static const uint32_t DEBOUNCE_DELAY = 50;
+static const uint32_t DOUBLE_CLICK_GAP = 250; // Lebih responsif (~2x lebih cepat untuk 1x tap, tetap nyaman untuk 2x tap)
+static const uint32_t DEBOUNCE_DELAY = 18;    // Debounce sigap agar tap cepat tidak pernah terlewat
 static uint32_t lastDebounceTime = 0;
 
 static uint32_t btnHoldStart = 0;
@@ -27,6 +27,7 @@ bool readButtonHeld() {
         } else if (!btnHoldFired && (millis() - btnHoldStart >= 500)) {
             btnHoldFired = true;
             btnHoldStart = 0;
+            lastClickTime = 0; // Hold bukan klik: batalkan single-click yang tertunda
             return true;
         }
     } else {

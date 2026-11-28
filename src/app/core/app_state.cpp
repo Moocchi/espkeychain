@@ -9,15 +9,17 @@ int folderCount = 0;
 int menuState = 0;
 int menuIndex = 0;
 String mainMenuList[] = {
+    "Jam Life",
     "Sytm Info",
     "Tampilkan Media",
-    "Up Media (BLE)",
+    "Up Media (WiFi)",
     "Spotify Remote",
     "Settings",
     "Format SD",
-    "Reset System"
+    "Reset System",
+    "Proto Menu"
 };
-int mainMenuCount = 7;
+int mainMenuCount = 9;
 
 String wifiList[20];
 int wifiCount = 0;

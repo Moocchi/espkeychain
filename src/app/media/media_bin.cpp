@@ -135,30 +135,9 @@ static String getBinFormatName(size_t fSize) {
     return "Unknown Format";
 }
 
-void showBinFile(String filename) {
-    String path = filename.startsWith("/") ? filename : "/" + filename;
-
-    File f = SD.open(path, "r");
-    if (!f) { Serial.println("MEDIA: not found: " + path); return; }
-
+// Decode satu file gambar (.qoi / .bin RGBA, RGB, RGB565, mono) ke buffer 240x240 RGB565.
+static bool decodeImage(File& f, bool isQoi, uint16_t* imgBuf) {
     size_t fSize = f.size();
-    bool isQoi = path.endsWith(".qoi") || path.endsWith(".QOI");
-    Serial.printf("MEDIA: File size: %d bytes\n", fSize);
-    String fmt = isQoi ? "QOI Image" : getBinFormatName(fSize);
-    Serial.println("MEDIA: Detected Format: " + fmt);
-
-    // Show format on OLED briefy
-    canvas.fillScreen(0);
-    canvas.setCursor(10, 20);
-    canvas.println("Playing MEDIA:");
-    canvas.setCursor(10, 35);
-    canvas.println(fmt);
-    canvasDisplay();
-    delay(800);
-
-    uint16_t* imgBuf = (uint16_t*)ps_malloc(115200); // 240x240x2
-    if (!imgBuf) { Serial.println("MEDIA: OOM!"); f.close(); return; }
-
     if (isQoi) {
         decodeQOI(f, imgBuf);
     } else if (fSize >= 230400) { // 32-bit RGBA
@@ -207,6 +186,47 @@ void showBinFile(String filename) {
             imgBuf[p] = (c >> 8) | (c << 8);
         }
     }
+    return true;
+}
+
+bool loadImageFile(const String& filename, uint16_t* out) {
+    String path = filename.startsWith("/") ? filename : "/" + filename;
+    File f = SD.open(path, "r");
+    if (!f) return false;
+    String low = path; low.toLowerCase();
+    bool ok = decodeImage(f, low.endsWith(".qoi"), out);
+    f.close();
+    return ok;
+}
+
+void mediaReleaseCache() {
+    clearPSRAMCache();
+}
+
+void showBinFile(String filename) {
+    String path = filename.startsWith("/") ? filename : "/" + filename;
+
+    File f = SD.open(path, "r");
+    if (!f) { Serial.println("MEDIA: not found: " + path); return; }
+
+    size_t fSize = f.size();
+    bool isQoi = path.endsWith(".qoi") || path.endsWith(".QOI");
+    Serial.printf("MEDIA: File size: %d bytes\n", fSize);
+    String fmt = isQoi ? "QOI Image" : getBinFormatName(fSize);
+    Serial.println("MEDIA: Detected Format: " + fmt);
+
+    // Show format on OLED briefy
+    canvas.fillScreen(0);
+    canvas.setCursor(10, 20);
+    canvas.println("Playing MEDIA:");
+    canvas.setCursor(10, 35);
+    canvas.println(fmt);
+    canvasDisplay();
+    delay(800);
+
+    uint16_t* imgBuf = (uint16_t*)ps_malloc(115200); // 240x240x2
+    if (!imgBuf) { Serial.println("MEDIA: OOM!"); f.close(); return; }
+    decodeImage(f, isQoi, imgBuf);
     f.close();
 
     display.drawRGBBitmap(0, 0, imgBuf, 240, 240);

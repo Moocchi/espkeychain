@@ -1,4 +1,5 @@
 #include "backlight.h"
+#include "lockscreen.h"
 #include <Preferences.h>
 #include <math.h>
 
@@ -32,7 +33,7 @@ void backlightInit() {
     lastActivityTime = millis();
     lastFadeTime = millis();
     isDimmed = false;
-    currentTimeoutMs = BL_INITIAL_TIMEOUT_MS;
+    currentTimeoutMs = (currentDimTimeout == 0) ? 0 : BL_INITIAL_TIMEOUT_MS;
     
     currentFadeLevel = BL_BRIGHTNESS_FULL;
     targetBrightness = BL_BRIGHTNESS_FULL;
@@ -47,9 +48,10 @@ void setBrightness(uint8_t level) {
 
 void backlightWake() {
     lastActivityTime = millis();
+    lockscreenTouchActivity();
     if (isDimmed) {
         isDimmed = false;
-        currentTimeoutMs = currentDimTimeout * 1000; // wake timeout based on user setting
+        currentTimeoutMs = (uint32_t)currentDimTimeout * 1000UL; // wake timeout based on user setting (0 = OFF)
         targetBrightness = BL_BRIGHTNESS_FULL; // Smooth wake up
     } else if (targetBrightness != BL_BRIGHTNESS_FULL) {
         // Interrupted while fading down
@@ -64,8 +66,8 @@ bool isBacklightDimmed() {
 void backlightUpdate() {
     uint32_t now = millis();
 
-    // Check timeout to trigger dim
-    if (!isDimmed) {
+    // Check timeout to trigger dim (0 = OFF -> layar tidak meredup otomatis)
+    if (!isDimmed && currentDimTimeout > 0 && currentTimeoutMs > 0) {
         if (now - lastActivityTime >= currentTimeoutMs) {
             isDimmed = true;
             targetBrightness = currentLowBrightness;
@@ -114,8 +116,13 @@ uint16_t getDimTimeout() {
 void setDimTimeout(uint16_t seconds) {
     currentDimTimeout = seconds;
     prefs.putUShort("dim_timeout", currentDimTimeout);
-    // Apply new timeout to currentTimeoutMs if currently awake
-    if (!isDimmed && currentTimeoutMs != BL_INITIAL_TIMEOUT_MS) {
-        currentTimeoutMs = currentDimTimeout * 1000;
+    if (currentDimTimeout == 0) {
+        // OFF -> pastikan layar terang penuh & tidak akan dim otomatis
+        currentTimeoutMs = 0;
+        isDimmed = false;
+        targetBrightness = BL_BRIGHTNESS_FULL;
+    } else {
+        lastActivityTime = millis();
+        currentTimeoutMs = (uint32_t)currentDimTimeout * 1000UL;
     }
 }
