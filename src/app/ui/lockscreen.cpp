@@ -27,9 +27,13 @@ constexpr float DEG2RAD   = 0.01745329252f;
 constexpr int  DEMO_BATTERY_PCT = 84;   // 0..100% — siap dihubungkan ke ADC baterai nanti
 constexpr bool DEMO_IS_CHARGING = true; // true = sedang charging (USB)
 
-// Font anti-aliased WatchGfx (mirip font geometris CMF Watch Pro 2)
-const wg::Font FONT_TIME_BIG = { &FreeSans24pt7b,     29.5f, false };
-const wg::Font FONT_DATE     = { &FreeSansBold24pt7b, 11.2f, false };
+// Font anti-aliased WatchGfx (mirip font geometris CMF Watch Pro 2 & Horizon Minimalis)
+const wg::Font FONT_TIME_BIG    = { &FreeSans24pt7b,     29.5f, false };
+const wg::Font FONT_HORIZON_H   = { &FreeSans24pt7b,     27.0f, false };
+const wg::Font FONT_HORIZON_M   = { &FreeSans24pt7b,     20.5f, false };
+const wg::Font FONT_HORIZON_DAY = { &FreeSans24pt7b,     10.6f, false };
+const wg::Font FONT_HORIZON_MON = { &FreeSans24pt7b,      9.2f, false };
+const wg::Font FONT_DATE        = { &FreeSansBold24pt7b, 11.2f, false };
 const wg::Font FONT_BAT      = { &FreeSansBold24pt7b,  9.5f, false };
 const wg::Font FONT_PILL     = { &FreeSansBold24pt7b,  7.4f, false };
 const wg::Font FONT_TEMP     = { &FreeSansBold24pt7b,  9.4f, false }; // Besar & jelas untuk suhu "42°"
@@ -268,14 +272,14 @@ static void applyBlackVignette(uint16_t* bgBuf) {
         for (int x = 0; x < SCREEN_SZ; x++) {
             float dx = (float)x - CX;
             float norm = min(1.0f, sqrtf(dx * dx + dy2) / 120.0f);
-            float vig = 0.28f + 0.46f * (norm * norm);
+            float vig = 0.18f + 0.40f * (norm * norm);
             uint8_t darkAlpha = (uint8_t)min(255.0f, vig * 255.0f);
             row[x] = wg::blend(row[x], COL_BLACK, darkAlpha);
         }
     }
 }
 
-// Muat background statis dari SD (non-GIF, non-folder), ekstrak Dynamic Color (jika aktif), lalu vignet!
+// Muat background statis dari SD (khusus .qoi / .bin, non-GIF & non-folder), ekstrak Dynamic Color (jika aktif), lalu vignet!
 static void prepareLockBackgroundAndPalette(uint16_t* bgBuf, LockPalette& pal) {
     pal = defaultCmfPalette();
     String bgName = getLockscreenBg();
@@ -489,6 +493,393 @@ static void renderLockscreenFrame(uint16_t* frameBuf, const uint16_t* bgBuf,
     wg::textSubpixel(s, FONT_DATE, dateBuf, dateX, 159.0f, COL_WHITE, scaleA(245), nullptr, scaleA(110));
 }
 
+// ─── LOCKSCREEN BARU (HORIZON MINIMALIS + GRADIENT WAKTU KONTINU 24 JAM) ───
+static inline float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+// Quintic smootherstep (C2 kontinu -> nol Mach band pada gradient!)
+static inline float smoother01(float t) {
+    t = clamp01(t);
+    return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+}
+
+struct HorizonGlowTheme {
+    float coreR, coreG, coreB; // Putih terang di tepi bawah
+    float midR,  midG,  midB;  // Warna utama waktu (biru / kuning-oranye / oranye / ungu)
+    float deepR, deepG, deepB; // Transisi gelap menuju OLED hitam murni
+};
+
+static HorizonGlowTheme lerpHorizonTheme(const HorizonGlowTheme& a, const HorizonGlowTheme& b, float t) {
+    float k = smoother01(t);
+    return {
+        a.coreR + (b.coreR - a.coreR) * k,
+        a.coreG + (b.coreG - a.coreG) * k,
+        a.coreB + (b.coreB - a.coreB) * k,
+        a.midR  + (b.midR  - a.midR)  * k,
+        a.midG  + (b.midG  - a.midG)  * k,
+        a.midB  + (b.midB  - a.midB)  * k,
+        a.deepR + (b.deepR - a.deepR) * k,
+        a.deepG + (b.deepG - a.deepG) * k,
+        a.deepB + (b.deepB - a.deepB) * k
+    };
+}
+
+// Evaluasi tema gradient langsung antar-warna sepanjang 24 jam (tanpa singgah ke putih pudar!):
+// Malam (Putih->Ungu) -> Pagi (Putih->Biru) -> Siang (Putih->Kuning-Oranye) -> Sore (Putih->Oranye) -> Malam (Putih->Ungu)
+static HorizonGlowTheme evalHorizonThemeForHour(float hourF) {
+    while (hourF < 0.0f)   hourF += 24.0f;
+    while (hourF >= 24.0f) hourF -= 24.0f;
+
+    static const HorizonGlowTheme TH_MALAM = { 250.0f, 246.0f, 255.0f,  112.0f,  86.0f, 250.0f,   32.0f,  18.0f, 118.0f };
+    static const HorizonGlowTheme TH_PAGI  = { 252.0f, 254.0f, 255.0f,   48.0f, 154.0f, 255.0f,   10.0f,  42.0f, 128.0f };
+    static const HorizonGlowTheme TH_SIANG = { 255.0f, 254.0f, 244.0f,  255.0f, 194.0f,  42.0f,  132.0f,  68.0f,   6.0f };
+    static const HorizonGlowTheme TH_SORE  = { 255.0f, 250.0f, 244.0f,  255.0f, 108.0f,  22.0f,  122.0f,  32.0f,   4.0f };
+    static const HorizonGlowTheme TH_SENJA = { 255.0f, 244.0f, 250.0f,  212.0f,  68.0f, 156.0f,   86.0f,  22.0f,  92.0f };
+
+    struct Stop { float h; const HorizonGlowTheme* th; };
+    static const Stop STOPS[] = {
+        {  0.0f, &TH_MALAM }, // 00:00 Malam (Putih -> Ungu)
+        {  4.4f, &TH_MALAM }, // 04:24 Akhir Malam
+        {  5.6f, &TH_PAGI  }, // 05:36 Langsung masuk Pagi (Ungu -> Biru)
+        { 10.4f, &TH_PAGI  }, // 10:24 Akhir Pagi
+        { 11.6f, &TH_SIANG }, // 11:36 Langsung masuk Siang (Biru -> Kuning agak Oranye, tanpa putih!)
+        { 14.4f, &TH_SIANG }, // 14:24 Akhir Siang
+        { 15.6f, &TH_SORE  }, // 15:36 Langsung masuk Sore (Kuning-Oranye -> Oranye)
+        { 18.2f, &TH_SORE  }, // 18:12 Akhir Sore
+        { 18.8f, &TH_SENJA }, // 18:48 Senja kaya warna (Oranye -> Magenta -> Ungu)
+        { 19.5f, &TH_MALAM }, // 19:30 Malam (Putih -> Ungu)
+        { 24.0f, &TH_MALAM }, // 24:00 Kembali ke 00:00
+    };
+    constexpr int N = sizeof(STOPS) / sizeof(STOPS[0]);
+    for (int i = 0; i < N - 1; i++) {
+        if (hourF <= STOPS[i + 1].h) {
+            float span = STOPS[i + 1].h - STOPS[i].h;
+            float t = (span > 1e-4f) ? ((hourF - STOPS[i].h) / span) : 0.0f;
+            return lerpHorizonTheme(*STOPS[i].th, *STOPS[i + 1].th, t);
+        }
+    }
+    return TH_MALAM;
+}
+
+// Precompute peta jarak u (0..255) sekali di PSRAM dengan rentang cahaya lembut lebih luas
+static void buildHorizonUMap(uint8_t* uMap) {
+    for (int y = 0; y < SCREEN_SZ; y++) {
+        uint8_t* row = &uMap[y * SCREEN_SZ];
+        float gy = (float)y - 254.0f;
+        float gy2 = gy * gy;
+        for (int x = 0; x < SCREEN_SZ; x++) {
+            float gx = ((float)x - CX) * 0.66f;
+            float dist = sqrtf(gx * gx + gy2);
+            float u = clamp01((dist - 4.0f) / 172.0f);
+            row[x] = (u >= 0.996f) ? 255 : (uint8_t)(u * 254.0f + 0.5f);
+        }
+    }
+}
+
+// Bake latar belakang hitam OLED + kubah cahaya optik kontinu (Gaussian C-infinity -> super blend!)
+// + true per-channel 4x4 Bayer dithering sebelum kuantisasi ke RGB565 (nol banding!)
+static void bakeHorizonBgFast(uint16_t* dst, const uint8_t* uMap, float hourF) {
+    // Dither 5-bit (-4..+3) untuk Red & Blue, dan 6-bit (-2..+1) untuk Green
+    static const int8_t BAYER_RB[4][4] = {
+        { -4,  0, -3,  1 },
+        {  2, -2,  3, -1 },
+        { -2,  2, -3,  1 },
+        {  3, -1,  2, -2 }
+    };
+    static const int8_t BAYER_G[4][4] = {
+        { -2,  0, -1,  1 },
+        {  1, -1,  1,  0 },
+        { -1,  1, -2,  0 },
+        {  1,  0,  1, -1 }
+    };
+
+    const HorizonGlowTheme th = evalHorizonThemeForHour(hourF);
+    uint8_t lutR[256], lutG[256], lutB[256];
+    for (int i = 0; i < 255; i++) {
+        float u = (float)i / 254.0f;
+        float u2 = u * u;
+        // 3 kurva Gaussian optik kontinu tanpa patahan sudut -> gradasi meluluhkan warna ke hitam OLED!
+        float whiteCore = expf(-u2 * 26.0f);
+        float mainGlow  = expf(-u2 * 4.5f);
+        float deepTail  = expf(-u2 * 1.85f);
+        float edgeZero  = 1.0f - smoother01((u - 0.78f) / 0.22f);
+
+        float r = (th.deepR * deepTail * 0.58f + th.midR * mainGlow + (th.coreR - th.midR) * whiteCore) * edgeZero;
+        float g = (th.deepG * deepTail * 0.58f + th.midG * mainGlow + (th.coreG - th.midG) * whiteCore) * edgeZero;
+        float b = (th.deepB * deepTail * 0.58f + th.midB * mainGlow + (th.coreB - th.midB) * whiteCore) * edgeZero;
+
+        lutR[i] = (uint8_t)max(0, min(255, (int)(r + 0.5f)));
+        lutG[i] = (uint8_t)max(0, min(255, (int)(g + 0.5f)));
+        lutB[i] = (uint8_t)max(0, min(255, (int)(b + 0.5f)));
+    }
+    lutR[255] = lutG[255] = lutB[255] = 0;
+
+    for (int y = 0; y < SCREEN_SZ; y++) {
+        uint16_t* row = &dst[y * SCREEN_SZ];
+        const uint8_t* uRow = &uMap[y * SCREEN_SZ];
+        const int8_t* dRB = BAYER_RB[y & 3];
+        const int8_t* dG  = BAYER_G [y & 3];
+        for (int x = 0; x < SCREEN_SZ; x++) {
+            uint8_t u = uRow[x];
+            if (u == 255) {
+                row[x] = COL_BLACK;
+            } else {
+                int bx = x & 3;
+                int r = (int)lutR[u] + (int)dRB[bx];
+                int g = (int)lutG[u] + (int)dG[bx];
+                int b = (int)lutB[u] + (int)dRB[bx];
+                if (r < 0) r = 0; else if (r > 255) r = 255;
+                if (g < 0) g = 0; else if (g > 255) g = 255;
+                if (b < 0) b = 0; else if (b > 255) b = 255;
+                row[x] = wg::rgb((uint8_t)r, (uint8_t)g, (uint8_t)b);
+            }
+        }
+    }
+}
+
+// Faktor kemunculan bintang malam (0.0 siang, fade-in mulus 18:15..19:30, penuh malam, fade-out 04:15..05:30)
+static float evalNightStarVis(float hourF) {
+    while (hourF < 0.0f)   hourF += 24.0f;
+    while (hourF >= 24.0f) hourF -= 24.0f;
+    if (hourF >= 19.5f || hourF <= 4.25f) return 1.0f;
+    if (hourF > 18.25f && hourF < 19.5f)  return smoother01((hourF - 18.25f) / 1.25f);
+    if (hourF > 4.25f  && hourF < 5.5f)   return 1.0f - smoother01((hourF - 4.25f) / 1.25f);
+    return 0.0f;
+}
+
+// Gambar bintang-bintang mungil berkelap-kelip halus di langit hitam malam (tidak bertabrakan dengan teks/garis)
+static void drawNightTwinkleStars(wg::Surface& s, float nightVis, float animSec, uint8_t masterAlpha) {
+    if (nightVis <= 0.01f || masterAlpha < 4) return;
+
+    struct NightStar {
+        float x, y;
+        float r;      // radius titik inti (0.7 .. 1.15 px)
+        float speed;  // kecepatan kedip alami (rad/s)
+        float phase;  // fase acak agar tidak berkedip serempak
+        uint8_t tint; // 0 = putih mutiara, 1 = biru es lembut, 2 = lavender lembut
+        bool sparkle; // true = kilau plus mungil saat puncak terang
+    };
+    static const NightStar STARS[] = {
+        // Langit kiri-atas (3 bintang seimbang di atas tanggal)
+        {  78.0f,  35.0f, 1.10f, 0.72f, 0.4f, 1, true  },
+        {  50.0f,  52.0f, 0.80f, 0.98f, 2.3f, 0, false },
+        {  98.0f,  46.0f, 0.76f, 0.62f, 4.5f, 2, false },
+        // Langit kanan-atas (3 bintang seimbang di atas angka jam)
+        { 156.0f,  35.0f, 1.12f, 0.66f, 1.8f, 0, true  },
+        { 184.0f,  52.0f, 0.82f, 1.05f, 3.9f, 1, false },
+        { 138.0f,  48.0f, 0.75f, 0.80f, 5.2f, 2, false },
+        // Sisi kanan jauh & kiri bawah (4 bintang pelengkap yang renggang & tenang)
+        { 202.0f,  86.0f, 1.02f, 0.86f, 4.8f, 1, true  },
+        {  46.0f, 144.0f, 0.82f, 0.92f, 1.4f, 2, false },
+        {  74.0f, 158.0f, 1.04f, 0.58f, 3.1f, 1, true  },
+        { 200.0f, 142.0f, 0.78f, 1.12f, 0.9f, 0, false },
+    };
+
+    const uint16_t TINTS[3] = {
+        wg::rgb(252, 250, 244), // warm pearl-white
+        wg::rgb(212, 232, 255), // cool ice-white
+        wg::rgb(228, 214, 255), // pale lavender-white
+    };
+
+    const float baseScale = nightVis * ((float)masterAlpha / 255.0f);
+    for (const auto& st : STARS) {
+        float w = 0.5f + 0.5f * sinf(animSec * st.speed + st.phase);
+        // Kurva kedip tajam namun lembut (bernapas & berkilau alami)
+        float tw = 0.16f + 0.84f * (w * w);
+        uint16_t col = TINTS[st.tint];
+
+        uint8_t coreA = (uint8_t)min(255.0f, tw * baseScale * 242.0f);
+        uint8_t glowA = (uint8_t)min(255.0f, tw * baseScale * 68.0f);
+        if (glowA > 4) {
+            wg::fillCircle(s, st.x, st.y, st.r + 1.45f, col, glowA);
+        }
+        if (coreA > 6) {
+            wg::fillCircle(s, st.x, st.y, st.r, col, coreA);
+        }
+
+        // Kilau 4-arah tipis mungil hanya saat bintang utama mencapai puncak kedip
+        if (st.sparkle && w > 0.55f) {
+            float sp = (w - 0.55f) / 0.45f;
+            uint8_t spA = (uint8_t)min(255.0f, sp * sp * baseScale * 175.0f);
+            if (spA > 8) {
+                int ix = (int)lroundf(st.x);
+                int iy = (int)lroundf(st.y);
+                for (int d = 1; d <= 3; d++) {
+                    uint8_t da = (uint8_t)((spA * (4 - d)) / 4);
+                    if (ix - d >= 0)        s.buf[iy * s.w + (ix - d)] = wg::blend(s.buf[iy * s.w + (ix - d)], col, da);
+                    if (ix + d < s.w)       s.buf[iy * s.w + (ix + d)] = wg::blend(s.buf[iy * s.w + (ix + d)], col, da);
+                    if (iy - d >= 0)        s.buf[(iy - d) * s.w + ix] = wg::blend(s.buf[(iy - d) * s.w + ix], col, da);
+                    if (iy + d < s.h)       s.buf[(iy + d) * s.w + ix] = wg::blend(s.buf[(iy + d) * s.w + ix], col, da);
+                }
+            }
+        }
+    }
+}
+
+static void renderHorizonLockFrame(uint16_t* frameBuf, const uint16_t* bgBuf,
+                                   const struct tm& t, bool btConnected,
+                                   float hourF, float animSec, uint8_t masterAlpha) {
+    if (masterAlpha >= 254) {
+        memcpy(frameBuf, bgBuf, SCREEN_SZ * SCREEN_SZ * sizeof(uint16_t));
+    } else if (masterAlpha == 0) {
+        memset(frameBuf, 0, SCREEN_SZ * SCREEN_SZ * sizeof(uint16_t));
+    } else {
+        for (int i = 0; i < SCREEN_SZ * SCREEN_SZ; i++) {
+            frameBuf[i] = (bgBuf[i] == 0) ? 0 : wg::blend(0, bgBuf[i], masterAlpha);
+        }
+    }
+
+    wg::Surface s{ frameBuf, SCREEN_SZ, SCREEN_SZ, 0 };
+    auto scaleA = [&](uint8_t a) -> uint8_t {
+        return (uint8_t)(((uint16_t)a * masterAlpha) / 255);
+    };
+
+    // 0. Bintang-bintang kecil blink-blink saat malam hari (muncul halus mulai 18:15, hilang saat fajar)
+    drawNightTwinkleStars(s, evalNightStarVis(hourF), animSec, masterAlpha);
+
+    // 1. Titik cahaya mungil di jam 12 (indikator halus koneksi Bluetooth)
+    {
+        float dx12 = CX;
+        float dy12 = 14.5f;
+        uint16_t dotGlow = btConnected ? wg::rgb(130, 178, 255) : wg::rgb(120, 126, 138);
+        uint16_t dotCore = btConnected ? wg::rgb(232, 242, 255) : wg::rgb(175, 180, 192);
+        wg::fillCircle(s, dx12, dy12, 3.8f, dotGlow, scaleA(btConnected ? 95 : 42));
+        wg::fillCircle(s, dx12, dy12, 1.75f, dotCore, scaleA(btConnected ? 235 : 155));
+    }
+
+    // 3. Crosshair 4-arah + persimpangan bintang cekung di pusat (120, 120) — 100% SAMBUNG TANPA CELAH!
+    {
+        constexpr float HW  = 0.65f;  // setengah tebal garis utama (~1.3 px crisp)
+        constexpr float R_F = 11.5f;  // radius lengkungan cekung bintang di titik temu tengah
+        constexpr float LIM = HW + R_F; // 12.15 px dari pusat
+
+        // Batas kotak bintang eksak (107..132) sehingga x=106 langsung nyambung ke x=107 dan x=132 langsung ke x=133!
+        constexpr int x0 = 107;
+        constexpr int x1 = 132;
+        constexpr int y0 = 107;
+        constexpr int y1 = 132;
+        uint8_t rayA = scaleA(236);
+
+        // 3a. Persimpangan bintang cekung di pusat (107..132, TANPA skip tepi -> 0 px celah!)
+        for (int y = y0; y <= y1; y++) {
+            float dy = (float)y + 0.5f - CY;
+            float ady = fabsf(dy);
+            uint16_t* row = &frameBuf[y * SCREEN_SZ];
+            for (int x = x0; x <= x1; x++) {
+                float dx = (float)x + 0.5f - CX;
+                float adx = fabsf(dx);
+
+                float d = min(adx - HW, ady - HW);
+                if (adx <= LIM && ady <= LIM) {
+                    float fx = adx - LIM;
+                    float fy = ady - LIM;
+                    float dFillet = R_F - sqrtf(fx * fx + fy * fy);
+                    d = min(d, dFillet);
+                }
+                float cov = clamp01(0.5f - d);
+                if (cov > 0.0f) {
+                    uint8_t pa = (uint8_t)(cov * (float)rayA + 0.5f);
+                    if (pa > 0) row[x] = wg::blend(row[x], COL_WHITE, pa);
+                }
+            }
+        }
+
+        // 3b. Sinar Kanan (133..204) — langsung menyambung persis dari x1=132 hingga index bar jam 3
+        for (int x = x1 + 1; x <= 204; x++) {
+            for (int y = 118; y <= 122; y++) {
+                float dist = fabsf(((float)y + 0.5f) - CY) - HW;
+                float cov = clamp01(0.5f - dist);
+                if (cov > 0.0f) {
+                    uint8_t pa = (uint8_t)(cov * (float)rayA + 0.5f);
+                    if (pa > 0) frameBuf[y * SCREEN_SZ + x] = wg::blend(frameBuf[y * SCREEN_SZ + x], COL_WHITE, pa);
+                }
+            }
+        }
+
+        // 3c. Sinar Bawah (133..207) — langsung menyambung persis dari y1=132 hingga tepat sebelum tick jam 6
+        for (int y = y1 + 1; y <= 207; y++) {
+            for (int x = 118; x <= 122; x++) {
+                float dist = fabsf(((float)x + 0.5f) - CX) - HW;
+                float cov = clamp01(0.5f - dist);
+                if (cov > 0.0f) {
+                    uint8_t pa = (uint8_t)(cov * (float)rayA + 0.5f);
+                    if (pa > 0) frameBuf[y * SCREEN_SZ + x] = wg::blend(frameBuf[y * SCREEN_SZ + x], COL_WHITE, pa);
+                }
+            }
+        }
+
+        // 3d. Sinar Atas (24..106) — menyambung mulus dengan HW & alpha identik di y0-1 lalu memudar halus ke atas
+        for (int y = 24; y < y0; y++) {
+            float prog = clamp01((float)(y - 24) / (float)(y0 - 1 - 24)); // 0 di atas -> 1.0 tepat di sambungan bintang
+            float fade = 0.07f + 0.93f * (prog * prog);
+            float hw   = 0.48f + (HW - 0.48f) * prog;
+            uint8_t a  = scaleA((uint8_t)(fade * 236.0f + 0.5f));
+            for (int x = 118; x <= 122; x++) {
+                float dist = fabsf(((float)x + 0.5f) - CX) - hw;
+                float cov = clamp01(0.5f - dist);
+                if (cov > 0.0f) {
+                    uint8_t pa = (uint8_t)(cov * (float)a + 0.5f);
+                    if (pa > 0) frameBuf[y * SCREEN_SZ + x] = wg::blend(frameBuf[y * SCREEN_SZ + x], COL_WHITE, pa);
+                }
+            }
+        }
+
+        // 3e. Sinar Kiri (18..106) — menyambung mulus dengan HW & alpha identik di x0-1 lalu memudar halus ke kiri
+        for (int x = 18; x < x0; x++) {
+            float prog = clamp01((float)(x - 18) / (float)(x0 - 1 - 18)); // 0 di kiri -> 1.0 tepat di sambungan bintang
+            float fade = 0.07f + 0.93f * (prog * prog);
+            float hw   = 0.48f + (HW - 0.48f) * prog;
+            uint8_t a  = scaleA((uint8_t)(fade * 236.0f + 0.5f));
+            for (int y = 118; y <= 122; y++) {
+                float dist = fabsf(((float)y + 0.5f) - CY) - hw;
+                float cov = clamp01(0.5f - dist);
+                if (cov > 0.0f) {
+                    uint8_t pa = (uint8_t)(cov * (float)a + 0.5f);
+                    if (pa > 0) frameBuf[y * SCREEN_SZ + x] = wg::blend(frameBuf[y * SCREEN_SZ + x], COL_WHITE, pa);
+                }
+            }
+        }
+    }
+
+    // 4. Index bar putih tebal di jam 3 & tick vertikal kecil di jam 6 (persis foto referensi!)
+    wg::fillRoundRect(s, 202.0f, CY - 2.3f, 20.0f, 4.6f, 2.2f, COL_WHITE, scaleA(255));
+    wg::fillRoundRect(s, CX - 1.3f, 213.0f, 2.6f, 10.5f, 1.3f, COL_WHITE, scaleA(248));
+
+    // 5. Tanggal di Kiri Angka Jam (Kuadran Kiri-Atas, Rata Kiri Rapi: "DD, DDD" & "Month" di bawahnya)
+    {
+        static const char* DAY3[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+        static const char* MON_FULL[12] = {
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December"
+        };
+        static const char* MON3[12] = {
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+        };
+        int wday = (t.tm_wday >= 0 && t.tm_wday < 7) ? t.tm_wday : 0;
+        int mon  = (t.tm_mon  >= 0 && t.tm_mon  < 12) ? t.tm_mon  : 0;
+        int mday = (t.tm_mday >= 1 && t.tm_mday <= 31) ? t.tm_mday : 1;
+
+        char dayLine[16];
+        snprintf(dayLine, sizeof(dayLine), "%02d, %s", mday, DAY3[wday]);
+        const char* monLine = MON_FULL[mon];
+        // Jika nama bulan panjang melampaui batas sebelum garis tengah, otomatis pakai 3 huruf agar tidak pernah nabrak
+        if (wg::textWidth(FONT_HORIZON_MON, monLine) > 65.0f) {
+            monLine = MON3[mon];
+        }
+
+        constexpr float LEFT_X = 38.0f; // Rata kiri rapi, sejajar secara vertikal dengan blok Jam di kanan
+        wg::textSubpixel(s, FONT_HORIZON_DAY, dayLine, LEFT_X,  86.0f, COL_WHITE, scaleA(238), nullptr, scaleA(65));
+        wg::textSubpixel(s, FONT_HORIZON_MON, monLine, LEFT_X, 102.0f, wg::rgb(214, 220, 232), scaleA(198), nullptr, scaleA(60));
+    }
+
+    // 6. Angka Jam (kuadran kanan-atas) & Menit (kuadran kanan-bawah) — minimalis elegan!
+    char hhBuf[4], mmBuf[4];
+    snprintf(hhBuf, sizeof(hhBuf), "%d",   t.tm_hour);
+    snprintf(mmBuf, sizeof(mmBuf), "%02d", t.tm_min);
+
+    wg::textSubpixel(s, FONT_HORIZON_H, hhBuf, 138.0f, 102.0f, COL_WHITE, scaleA(252), nullptr, scaleA(65));
+    wg::textSubpixel(s, FONT_HORIZON_M, mmBuf, 138.0f, 154.0f, COL_WHITE, scaleA(245), nullptr, scaleA(70));
+}
+
 // Render layar indikator sinkronisasi Wi-Fi + NTP saat boot (anti-aliased, flicker-free)
 static void renderBootSyncScreen(uint16_t* frameBuf, const char* title, const char* subtitle,
                                  float spinDeg, bool showArc) {
@@ -513,21 +904,9 @@ static void renderBootSyncScreen(uint16_t* frameBuf, const char* title, const ch
     pushRoundFrame(frameBuf);
 }
 
-// Render Main Menu (monokrom 128x64 canvas) terpusat di buffer 240x240 RGB565
+// Render Main Menu / submenu aktif penuh 240x240 RGB565 (identik dengan Settings UI)
 static void buildMainMenuRevealBuf(uint16_t* dst) {
-    renderMenuCanvas();
-    memset(dst, 0, SCREEN_SZ * SCREEN_SZ * sizeof(uint16_t));
-    const uint8_t* mono = canvas.getBuffer();
-    const int ox = (SCREEN_SZ - SCREEN_WIDTH) / 2;   // 56
-    const int oy = (SCREEN_SZ - SCREEN_HEIGHT) / 2;  // 88
-    for (int y = 0; y < SCREEN_HEIGHT; y++) {
-        uint16_t* row = &dst[(oy + y) * SCREEN_SZ + ox];
-        const uint8_t* mrow = &mono[y * (SCREEN_WIDTH / 8)];
-        for (int x = 0; x < SCREEN_WIDTH; x++) {
-            bool on = mrow[x >> 3] & (0x80 >> (x & 7));
-            row[x] = on ? COL_WHITE : COL_BLACK;
-        }
-    }
+    renderMenuToBuffer(dst);
 }
 
 // Animasi Cross-Fade mulus 60 FPS saat unlock (Lockscreen -> Menu Utama via DMA strip SRAM!)
@@ -604,6 +983,12 @@ static bool     sDynColorEnabled   = true; // default ON
 static bool     sUiFontLoaded      = false;
 static uint8_t  sUiFontStyle       = 1;    // 0 = Default (FreeSans), 1 = HarmonyOS Sans
 
+static bool     sLockUiLoaded      = false;
+static uint8_t  sLockUiStyle       = 2;    // 1 = Classic CMF, 2 = Horizon Minimalis (default)
+
+static bool     sBootSyncLoaded    = false;
+static uint8_t  sBootSyncMode      = 0;    // 0 = BT (default, langsung dari HP!), 1 = WiFi NTP
+
 uint16_t getLockTimeoutSec() {
     if (!sLockTimeoutLoaded) {
         Preferences prefs;
@@ -669,6 +1054,48 @@ void setUiFontStyle(uint8_t style) {
     prefs.end();
 }
 
+uint8_t getLockUiStyle() {
+    if (!sLockUiLoaded) {
+        Preferences prefs;
+        prefs.begin("sys", true);
+        uint8_t v = prefs.getUChar("lock_ui", 2);
+        prefs.end();
+        sLockUiStyle = (v == 1) ? 1 : 2;
+        sLockUiLoaded = true;
+    }
+    return sLockUiStyle;
+}
+
+void setLockUiStyle(uint8_t style) {
+    sLockUiStyle = (style == 1) ? 1 : 2;
+    sLockUiLoaded = true;
+    Preferences prefs;
+    prefs.begin("sys", false);
+    prefs.putUChar("lock_ui", sLockUiStyle);
+    prefs.end();
+}
+
+uint8_t getBootSyncMode() {
+    if (!sBootSyncLoaded) {
+        Preferences prefs;
+        prefs.begin("sys", true);
+        uint8_t v = prefs.getUChar("time_sync", 0); // default 0 = BT
+        prefs.end();
+        sBootSyncMode = (v == 1) ? 1 : 0;
+        sBootSyncLoaded = true;
+    }
+    return sBootSyncMode;
+}
+
+void setBootSyncMode(uint8_t mode) {
+    sBootSyncMode = (mode == 1) ? 1 : 0;
+    sBootSyncLoaded = true;
+    Preferences prefs;
+    prefs.begin("sys", false);
+    prefs.putUChar("time_sync", sBootSyncMode);
+    prefs.end();
+}
+
 void lockscreenTouchActivity() {
     sLastActivityMs = millis();
 }
@@ -713,15 +1140,71 @@ int lockscreenListBgFiles(String* out, int maxCount) {
                 out[n++] = name;
             }
         }
+        f.close();
         f = root.openNextFile();
     }
     root.close();
     return n;
 }
 
-// ---------------- Boot Wi-Fi Connect & NTP Sync (WIB UTC+7) ----------------
+// ---------------- Boot Time Sync: BT (dari HP via BLE) atau WiFi NTP ----------------
 
 void lockscreenSyncBootNtp() {
+    // Set default zona waktu WIB (UTC+7) sejak awal
+    setenv("TZ", "UTC-07:00", 1);
+    tzset();
+
+    // Mode 0: Sync via Bluetooth (BLE) langsung dari Aplikasi Ganci di HP (tanpa Wi-Fi/hotspot!)
+    if (getBootSyncMode() == 0) {
+        uint16_t* frameBuf = (uint16_t*)ps_malloc(SCREEN_SZ * SCREEN_SZ * sizeof(uint16_t));
+        if (!frameBuf) return;
+
+        uint32_t prevCpuMhz = getCpuFrequencyMhz();
+        setCpuFrequencyMhz(240);
+        wg::setHarmonyOverride(getUiFontStyle() == 1);
+
+        Serial.println("[BootSync] Mode BT: menunggu sinkronisasi jam via BLE dari HP...");
+        bool synced  = SpotifyRemote.isTimeSyncedByBle();
+        bool skipped = false;
+        float spinDeg = 0.0f;
+        uint32_t t0 = millis();
+
+        resetButtonHold();
+        while (!synced && (millis() - t0 < 8000)) {
+            backlightUpdate();
+            serialTransferPoll();
+            if (readButtonHeld()) { skipped = true; break; }
+            if (SpotifyRemote.isTimeSyncedByBle()) { synced = true; break; }
+            const char* sub = SpotifyRemote.isConnected() ? "BT Terhubung..." : "Menunggu HP...";
+            renderBootSyncScreen(frameBuf, "Syncing BT", sub, spinDeg, true);
+            spinDeg = fmodf(spinDeg + 18.0f, 360.0f);
+            delay(45);
+            yield();
+        }
+
+        if (synced) {
+            time_t nowSec = time(nullptr);
+            struct tm t;
+            localtime_r(&nowSec, &t);
+            char okBuf[24];
+            snprintf(okBuf, sizeof(okBuf), "%02d:%02d  %02d/%02d/%04d",
+                     t.tm_hour, t.tm_min, t.tm_mday, t.tm_mon + 1, t.tm_year + 1900);
+            Serial.printf("[BootSync] Tersinkron via BT: %s\n", okBuf);
+            renderBootSyncScreen(frameBuf, "BT Time Synced", okBuf, 0.0f, false);
+            delay(500);
+        } else if (!skipped) {
+            Serial.println("[BootSync] BT belum terhubung, lanjut ke Lockscreen (auto-sync saat connect).");
+            renderBootSyncScreen(frameBuf, "BT Standby", "Auto-sync saat connect", 0.0f, false);
+            delay(550);
+        }
+
+        wg::setHarmonyOverride(false);
+        setCpuFrequencyMhz(prevCpuMhz);
+        free(frameBuf);
+        return;
+    }
+
+    // Mode 1: Sync via Wi-Fi NTP (seperti sebelumnya)
     Preferences prefs;
     prefs.begin("sys", true);
     String ssid = prefs.getString("wifi_ssid", "");
@@ -831,8 +1314,12 @@ void runLockscreen(const uint16_t* revealBuf) {
     setCpuFrequencyMhz(240);
     wg::setHarmonyOverride(getUiFontStyle() == 1);
 
-    LockPalette pal;
-    prepareLockBackgroundAndPalette(bgBuf, pal);
+    const bool useHorizonUi = (getLockUiStyle() == 2);
+    uint8_t* horizonUMap = nullptr;
+    if (useHorizonUi) {
+        horizonUMap = (uint8_t*)ps_malloc(SCREEN_SZ * SCREEN_SZ);
+        if (horizonUMap) buildHorizonUMap(horizonUMap);
+    }
 
     struct tm t;
     auto readClock = [&]() {
@@ -849,14 +1336,27 @@ void runLockscreen(const uint16_t* revealBuf) {
     };
     readClock();
 
+    LockPalette pal = defaultCmfPalette();
+    int lastHorizonMinKey = t.tm_hour * 60 + t.tm_min;
+    if (useHorizonUi && horizonUMap) {
+        bakeHorizonBgFast(bgBuf, horizonUMap, (float)t.tm_hour + (float)t.tm_min / 60.0f);
+    } else {
+        prepareLockBackgroundAndPalette(bgBuf, pal);
+    }
+
     int  espTempC = (int)lroundf(temperatureRead());
     bool btConn   = SpotifyRemote.isConnected();
 
     // Fade-in halus 60 FPS saat masuk Lockscreen
+    float initHourF = (float)t.tm_hour + (float)t.tm_min / 60.0f;
     for (int step = 1; step <= 10; step++) {
         uint8_t a = (uint8_t)((step * 255) / 10);
-        renderLockscreenFrame(frameBuf, bgBuf, pal, t, true, DEMO_BATTERY_PCT, DEMO_IS_CHARGING,
-                              espTempC, btConn, 0.0f, a);
+        if (useHorizonUi && horizonUMap) {
+            renderHorizonLockFrame(frameBuf, bgBuf, t, btConn, initHourF, 0.0f, a);
+        } else {
+            renderLockscreenFrame(frameBuf, bgBuf, pal, t, true, DEMO_BATTERY_PCT, DEMO_IS_CHARGING,
+                                  espTempC, btConn, 0.0f, a);
+        }
         pushRoundFrame(frameBuf, stripSram);
     }
 
@@ -865,21 +1365,28 @@ void runLockscreen(const uint16_t* revealBuf) {
     uint32_t lastDrawMs = 0;
     uint32_t lastTempMs = startMs;
     int      lastSec    = t.tm_sec;
+    uint32_t lastBleTimeVer = SpotifyRemote.getBleTimeSyncVersion();
     bool     colonOn    = true;
     bool     rippleActivePrev = false;
+
+    // Simulasi LOOP 24 jam (00:00 -> 23:59 -> 00:00 terus berulang) di Lockscreen Horizon:
+    // Tahan tombol (Hold) untuk mulai/stop, atau 1x klik untuk kembali ke jam asli!
+    bool     simActive  = false;
+    uint32_t simStartMs = 0;
+    constexpr uint32_t SIM_DUR_MS = 24000UL; // 24 detik per putaran (1 detik = 1 jam, terus ngeloop!)
 
     while (true) {
         backlightUpdate();
         serialTransferPoll();
         if (isWifiTransferActive()) wifiTransferUpdate();
 
-        if (SpotifyRemote.isReceivingMedia()) {
+        if (SpotifyRemote.isTransferRequested()) {
             break;
         }
 
         int btn = readButtonState();
         if (btn == 2) {
-            // 2x Klik -> Animasi Cross-Fade mulus 60 FPS membuka Menu Utama!
+            // 2x Klik -> Animasi Cross-Fade mulus 60 FPS membuka layar di bawahnya!
             uint16_t* underBuf = (uint16_t*)ps_malloc(SCREEN_SZ * SCREEN_SZ * sizeof(uint16_t));
             if (underBuf) {
                 if (revealBuf) {
@@ -889,17 +1396,41 @@ void runLockscreen(const uint16_t* revealBuf) {
                 }
                 playCrossFadeUnlock(frameBuf, underBuf, stripSram);
                 free(underBuf);
+            } else if (!revealBuf) {
+                drawMenu();
             }
             break;
         }
 
-        readButtonHeld();
-
+        bool held = readButtonHeld();
         uint32_t nowMs = millis();
         bool needDraw = false;
 
-        // Update suhu ESP32 setiap 5 detik
-        if (nowMs - lastTempMs >= 5000) {
+        if (useHorizonUi && horizonUMap) {
+            if (held) {
+                // Tahan tombol -> toggle simulasi penuh 00:00 -> 00:00 (24 jam)
+                simActive = !simActive;
+                if (simActive) {
+                    simStartMs = nowMs;
+                    backlightWake();
+                } else {
+                    readClock();
+                    lastHorizonMinKey = t.tm_hour * 60 + t.tm_min;
+                    bakeHorizonBgFast(bgBuf, horizonUMap, (float)t.tm_hour + (float)t.tm_min / 60.0f);
+                }
+                needDraw = true;
+            } else if (btn == 1 && simActive && (nowMs - simStartMs > 400)) {
+                // 1x klik saat simulasi -> hentikan simulasi & balik ke jam asli
+                simActive = false;
+                readClock();
+                lastHorizonMinKey = t.tm_hour * 60 + t.tm_min;
+                bakeHorizonBgFast(bgBuf, horizonUMap, (float)t.tm_hour + (float)t.tm_min / 60.0f);
+                needDraw = true;
+            }
+        }
+
+        // Update suhu ESP32 setiap 5 detik (khusus mode Classic CMF)
+        if (!useHorizonUi && nowMs - lastTempMs >= 5000) {
             lastTempMs = nowMs;
             int newTemp = (int)lroundf(temperatureRead());
             if (newTemp != espTempC) {
@@ -908,33 +1439,78 @@ void runLockscreen(const uint16_t* revealBuf) {
             }
         }
 
-        // Update status koneksi Bluetooth secara live
+        // Update status koneksi Bluetooth & cek jika jam baru disinkron via BLE di background
         bool newBt = SpotifyRemote.isConnected();
         if (newBt != btConn) {
             btConn = newBt;
             needDraw = true;
         }
-
-        readClock();
-        if (t.tm_sec != lastSec) {
-            lastSec = t.tm_sec;
-            colonOn = (t.tm_sec % 2 == 0);
+        uint32_t curBleTimeVer = SpotifyRemote.getBleTimeSyncVersion();
+        if (curBleTimeVer != lastBleTimeVer) {
+            lastBleTimeVer = curBleTimeVer;
+            lastHorizonMinKey = -1; // paksa re-bake gradient Horizon sesuai jam HP terbaru!
             needDraw = true;
         }
-        // Animasi ripple charging 1x per 3 detik (aktif 1,25 dtk @ ~25 FPS, lalu tenang 1,75 dtk)
-        float secNow = (float)(nowMs - startMs) * 0.001f;
-        bool rippleActiveNow = DEMO_IS_CHARGING && (fmodf(secNow, 3.0f) < 1.25f);
-        if (rippleActiveNow) {
-            if (nowMs - lastDrawMs >= 40) needDraw = true;
-        } else if (rippleActivePrev) {
-            needDraw = true; // Render 1 frame bersih tepat saat ripple selesai memudar
+
+        struct tm dispT = t;
+        float dispHourF = (float)t.tm_hour + (float)t.tm_min / 60.0f;
+        if (useHorizonUi && horizonUMap && simActive) {
+            // Jaga layar tetap terang selama simulasi berjalan
+            backlightWake();
+            if (nowMs - lastDrawMs >= 25) {
+                // Loop terus 00:00 -> 23:59 -> 00:00 (~40 FPS mulus, 1 detik = 1 jam)
+                uint32_t el = (nowMs - simStartMs) % SIM_DUR_MS;
+                dispHourF = ((float)el / (float)SIM_DUR_MS) * 24.0f;
+                int totalSec = (int)(dispHourF * 3600.0f);
+                dispT.tm_hour = (totalSec / 3600) % 24;
+                dispT.tm_min  = (totalSec / 60) % 60;
+                dispT.tm_sec  = totalSec % 60;
+                bakeHorizonBgFast(bgBuf, horizonUMap, dispHourF);
+                needDraw = true;
+            }
+        } else {
+            readClock();
+            dispT = t;
+            dispHourF = (float)t.tm_hour + (float)t.tm_min / 60.0f;
+            if (useHorizonUi && horizonUMap) {
+                int minKey = t.tm_hour * 60 + t.tm_min;
+                if (minKey != lastHorizonMinKey) {
+                    lastHorizonMinKey = minKey;
+                    bakeHorizonBgFast(bgBuf, horizonUMap, dispHourF);
+                    needDraw = true;
+                }
+                // Animasi bintang malam blink-blink halus (~25 FPS hanya saat malam / senja)
+                if (evalNightStarVis(dispHourF) > 0.01f && (nowMs - lastDrawMs >= 40)) {
+                    needDraw = true;
+                }
+            }
+            if (t.tm_sec != lastSec) {
+                lastSec = t.tm_sec;
+                colonOn = (t.tm_sec % 2 == 0);
+                needDraw = true;
+            }
         }
-        rippleActivePrev = rippleActiveNow;
+
+        float secNow = (float)(nowMs - startMs) * 0.001f;
+        if (!useHorizonUi) {
+            // Animasi ripple charging 1x per 3 detik (aktif 1,25 dtk @ ~25 FPS, lalu tenang 1,75 dtk)
+            bool rippleActiveNow = DEMO_IS_CHARGING && (fmodf(secNow, 3.0f) < 1.25f);
+            if (rippleActiveNow) {
+                if (nowMs - lastDrawMs >= 40) needDraw = true;
+            } else if (rippleActivePrev) {
+                needDraw = true; // Render 1 frame bersih tepat saat ripple selesai memudar
+            }
+            rippleActivePrev = rippleActiveNow;
+        }
 
         if (needDraw) {
             lastDrawMs = nowMs;
-            renderLockscreenFrame(frameBuf, bgBuf, pal, t, colonOn, DEMO_BATTERY_PCT, DEMO_IS_CHARGING,
-                                  espTempC, btConn, secNow, 255);
+            if (useHorizonUi && horizonUMap) {
+                renderHorizonLockFrame(frameBuf, bgBuf, dispT, btConn, dispHourF, secNow, 255);
+            } else {
+                renderLockscreenFrame(frameBuf, bgBuf, pal, dispT, colonOn, DEMO_BATTERY_PCT, DEMO_IS_CHARGING,
+                                      espTempC, btConn, secNow, 255);
+            }
             pushRoundFrame(frameBuf, stripSram);
         } else {
             delay(8);
@@ -944,6 +1520,7 @@ void runLockscreen(const uint16_t* revealBuf) {
 
     wg::setHarmonyOverride(false);
     setCpuFrequencyMhz(prevCpuMhz);
+    if (horizonUMap) free(horizonUMap);
     if (stripSram) free(stripSram);
     free(bgBuf);
     free(frameBuf);

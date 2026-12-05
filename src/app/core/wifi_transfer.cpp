@@ -24,18 +24,28 @@ static void sendCorsHeaders() {
 }
 
 static File uploadTargetFile;
+static size_t uploadExpectedSize = 0;
+static bool uploadWriteFailed = false;
+static bool uploadVerifiedOk = false;
 
 static void handleUploadChunk() {
     HTTPUpload& upload = server.upload();
     if (upload.status == UPLOAD_FILE_START) {
         String filename = upload.filename;
+        if (server.hasArg("path") && server.arg("path").length() > 0) {
+            filename = server.arg("path");
+        }
+        filename.trim();
         if (!filename.startsWith("/")) filename = "/" + filename;
         currentUploadFile = filename;
         uploadBytesReceived = 0;
-        uploadBytesTotal = upload.totalSize;
+        uploadExpectedSize = server.hasArg("size") ? (size_t)server.arg("size").toInt() : 0;
+        uploadBytesTotal = (uploadExpectedSize > 0) ? uploadExpectedSize : upload.totalSize;
+        uploadWriteFailed = false;
+        uploadVerifiedOk = false;
         transferPercent = 0;
         transferStatusText = "Menerima: " + filename;
-        Serial.printf("[WiFi Upload] Mulai: %s\n", filename.c_str());
+        Serial.printf("[WiFi Upload] Mulai: %s (expect=%u)\n", filename.c_str(), (unsigned)uploadExpectedSize);
 
         // Buat parent folder jika ada
         int lastSlash = filename.lastIndexOf('/');
@@ -44,33 +54,71 @@ static void handleUploadChunk() {
             if (!SD.exists(dir)) SD.mkdir(dir);
         }
 
+        if (uploadTargetFile) uploadTargetFile.close();
         if (SD.exists(filename)) SD.remove(filename);
         uploadTargetFile = SD.open(filename, FILE_WRITE);
         if (!uploadTargetFile) {
+            uploadWriteFailed = true;
             Serial.printf("[WiFi Upload] Gagal buka %s\n", filename.c_str());
             transferStatusText = "Gagal buka file";
         }
     } else if (upload.status == UPLOAD_FILE_WRITE) {
-        if (uploadTargetFile) {
-            uploadTargetFile.write(upload.buf, upload.currentSize);
-            uploadBytesReceived += upload.currentSize;
+        if (uploadTargetFile && !uploadWriteFailed && upload.currentSize > 0) {
+            size_t off = 0;
+            while (off < upload.currentSize) {
+                size_t n = uploadTargetFile.write(upload.buf + off, upload.currentSize - off);
+                if (n == 0) {
+                    uploadWriteFailed = true;
+                    Serial.printf("[WiFi Upload] Short/failed write at %u!\n", (unsigned)uploadBytesReceived);
+                    break;
+                }
+                off += n;
+            }
+            uploadBytesReceived += off;
             if (uploadBytesTotal > 0) {
-                transferPercent = (int)((uploadBytesReceived * 100) / uploadBytesTotal);
+                transferPercent = (int)min((size_t)100, (uploadBytesReceived * 100) / uploadBytesTotal);
             }
         }
     } else if (upload.status == UPLOAD_FILE_END) {
         if (uploadTargetFile) {
+            uploadTargetFile.flush();
             uploadTargetFile.close();
-            Serial.printf("[WiFi Upload] Selesai: %s (%u byte)\n", currentUploadFile.c_str(), uploadBytesReceived);
         }
-        transferStatusText = "Selesai: " + currentUploadFile;
-        transferPercent = 100;
+        size_t actualOnDisk = 0;
+        if (!uploadWriteFailed) {
+            File chk = SD.open(currentUploadFile, FILE_READ);
+            if (chk) {
+                actualOnDisk = chk.size();
+                chk.close();
+            }
+        }
+        bool sizeMatch = (uploadExpectedSize == 0 || actualOnDisk == uploadExpectedSize) &&
+                         (actualOnDisk == uploadBytesReceived) &&
+                         (actualOnDisk > 0);
+        if (!uploadWriteFailed && sizeMatch) {
+            uploadVerifiedOk = true;
+            transferStatusText = "Selesai: " + currentUploadFile;
+            transferPercent = 100;
+            Serial.printf("[WiFi Upload] Verified OK: %s (%u byte)\n", currentUploadFile.c_str(), (unsigned)actualOnDisk);
+        } else {
+            uploadVerifiedOk = false;
+            if (SD.exists(currentUploadFile)) SD.remove(currentUploadFile);
+            transferStatusText = "Upload corrupt/gagal";
+            transferPercent = 0;
+            Serial.printf("[WiFi Upload] CORRUPT/MISMATCH: %s (recv=%u disk=%u expect=%u err=%d)\n",
+                          currentUploadFile.c_str(), (unsigned)uploadBytesReceived,
+                          (unsigned)actualOnDisk, (unsigned)uploadExpectedSize, uploadWriteFailed ? 1 : 0);
+        }
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
         if (uploadTargetFile) {
             uploadTargetFile.close();
+        }
+        if (currentUploadFile.length() > 0 && SD.exists(currentUploadFile)) {
             SD.remove(currentUploadFile);
         }
+        uploadVerifiedOk = false;
         transferStatusText = "Upload dibatalkan";
+        transferPercent = 0;
         Serial.println("[WiFi Upload] Dibatalkan");
     }
 }
@@ -213,9 +261,97 @@ void wifiTransferStart() {
         server.send(200, "application/json", output);
     });
 
+    server.on("/file", HTTP_GET, []() {
+        sendCorsHeaders();
+        server.sendHeader("Access-Control-Expose-Headers", "X-Resolved-File");
+
+        if (!server.hasArg("path")) {
+            server.send(400, "text/plain", "Missing path");
+            return;
+        }
+
+        String path = server.arg("path");
+        path.trim();
+        if (path.indexOf("..") != -1) {
+            server.send(403, "text/plain", "Forbidden");
+            return;
+        }
+        while (path.endsWith("/") && path.length() > 1) {
+            path = path.substring(0, path.length() - 1);
+        }
+        if (!path.startsWith("/")) path = "/" + path;
+
+        File target = SD.open(path, "r");
+        if (!target) {
+            server.send(404, "text/plain", "Not Found");
+            return;
+        }
+
+        String resolvedName = path;
+        if (target.isDirectory()) {
+            // Folder animasi: ambil file media pertama (.qoi/.bin/.gif) secara alfabetis sebagai thumbnail
+            String bestFullPath = "";
+            String bestBaseName = "";
+            String prefixWithSlash = path + "/";
+            File child = target.openNextFile();
+            while (child) {
+                bool isDir = child.isDirectory();
+                String cname = String(child.name());
+                child.close();
+                if (!isDir) {
+                    String fullChild;
+                    if (cname.length() >= prefixWithSlash.length() &&
+                        cname.substring(0, prefixWithSlash.length()).equalsIgnoreCase(prefixWithSlash)) {
+                        fullChild = cname;
+                    } else if (cname.startsWith("/")) {
+                        fullChild = path + cname;
+                    } else {
+                        fullChild = path + "/" + cname;
+                    }
+                    int slash = fullChild.lastIndexOf('/');
+                    String base = (slash >= 0) ? fullChild.substring(slash + 1) : fullChild;
+                    String low = base;
+                    low.toLowerCase();
+                    if (low.endsWith(".qoi") || low.endsWith(".bin") || low.endsWith(".gif")) {
+                        if (bestBaseName.length() == 0 || low < bestBaseName) {
+                            bestBaseName = low;
+                            bestFullPath = fullChild;
+                        }
+                    }
+                }
+                child = target.openNextFile();
+            }
+            target.close();
+
+            if (bestFullPath.length() == 0) {
+                server.send(404, "text/plain", "No media in folder");
+                return;
+            }
+            target = SD.open(bestFullPath, "r");
+            if (!target) {
+                server.send(404, "text/plain", "Open child failed");
+                return;
+            }
+            resolvedName = bestFullPath;
+        }
+
+        int slash = resolvedName.lastIndexOf('/');
+        String baseOnly = (slash >= 0) ? resolvedName.substring(slash + 1) : resolvedName;
+        server.sendHeader("X-Resolved-File", baseOnly);
+        server.streamFile(target, "application/octet-stream");
+        target.close();
+    });
+
     server.on("/upload", HTTP_POST, []() {
         sendCorsHeaders();
-        server.send(200, "application/json", "{\"success\":true,\"message\":\"Upload berhasil\"}");
+        char resp[160];
+        if (uploadVerifiedOk) {
+            snprintf(resp, sizeof(resp), "{\"success\":true,\"bytes\":%u}", (unsigned)uploadBytesReceived);
+            server.send(200, "application/json", resp);
+        } else {
+            snprintf(resp, sizeof(resp), "{\"success\":false,\"error\":\"size_mismatch\",\"bytes\":%u}", (unsigned)uploadBytesReceived);
+            server.send(500, "application/json", resp);
+        }
     }, handleUploadChunk);
 
     server.on("/delete", HTTP_POST, []() {

@@ -26,7 +26,6 @@ bool readButtonHeld() {
             btnHoldFired = false;
         } else if (!btnHoldFired && (millis() - btnHoldStart >= 500)) {
             btnHoldFired = true;
-            btnHoldStart = 0;
             lastClickTime = 0; // Hold bukan klik: batalkan single-click yang tertunda
             return true;
         }

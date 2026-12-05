@@ -34,4 +34,12 @@ void setLockDynamicColor(bool enable);
 uint8_t getUiFontStyle();
 void setUiFontStyle(uint8_t style);
 
+// Pilihan gaya Lockscreen (1 = Classic CMF, 2 = Horizon Minimalis dengan gradient waktu)
+uint8_t getLockUiStyle();
+void setLockUiStyle(uint8_t style);
+
+// Pilihan sumber sinkronisasi jam saat boot (0 = BT dari HP, 1 = WiFi NTP)
+uint8_t getBootSyncMode();
+void setBootSyncMode(uint8_t mode);
+
 #endif // LOCKSCREEN_H

@@ -194,6 +194,74 @@ static int pickFont(uint32_t cp) {
   return -1;
 }
 
+// Fallback huruf Latin beraksen (Vietnam, Eropa, dll.) ke huruf ASCII dasar
+// apabila file .ttf di SD belum memiliki glyph aksen tersebut.
+static uint32_t fallbackBaseLatin(uint32_t cp) {
+  switch (cp) {
+    case 0x00E0: case 0x00E1: case 0x00E2: case 0x00E3: case 0x00E4: case 0x00E5:
+    case 0x0101: case 0x0103: case 0x0105:
+    case 0x1EA1: case 0x1EA3: case 0x1EA5: case 0x1EA7: case 0x1EA9: case 0x1EAB: case 0x1EAD:
+    case 0x1EAF: case 0x1EB1: case 0x1EB3: case 0x1EB5: case 0x1EB7:
+      return 'a';
+    case 0x00C0: case 0x00C1: case 0x00C2: case 0x00C3: case 0x00C4: case 0x00C5:
+    case 0x0100: case 0x0102: case 0x0104:
+    case 0x1EA0: case 0x1EA2: case 0x1EA4: case 0x1EA6: case 0x1EA8: case 0x1EAA: case 0x1EAC:
+    case 0x1EAE: case 0x1EB0: case 0x1EB2: case 0x1EB4: case 0x1EB6:
+      return 'A';
+    case 0x0111: case 0x00F0: return 'd';
+    case 0x0110: case 0x00D0: return 'D';
+    case 0x00E8: case 0x00E9: case 0x00EA: case 0x00EB: case 0x0113: case 0x0115: case 0x0117: case 0x0119:
+    case 0x1EB9: case 0x1EBB: case 0x1EBD: case 0x1EBF: case 0x1EC1: case 0x1EC3: case 0x1EC5: case 0x1EC7:
+      return 'e';
+    case 0x00C8: case 0x00C9: case 0x00CA: case 0x00CB: case 0x0112: case 0x0114: case 0x0116: case 0x0118:
+    case 0x1EB8: case 0x1EBA: case 0x1EBC: case 0x1EBE: case 0x1EC0: case 0x1EC2: case 0x1EC4: case 0x1EC6:
+      return 'E';
+    case 0x00EC: case 0x00ED: case 0x00EE: case 0x00EF: case 0x0129: case 0x012B: case 0x1EC9: case 0x1ECB:
+      return 'i';
+    case 0x00CC: case 0x00CD: case 0x00CE: case 0x00CF: case 0x0128: case 0x012A: case 0x1EC8: case 0x1ECA:
+      return 'I';
+    case 0x00F2: case 0x00F3: case 0x00F4: case 0x00F5: case 0x00F6: case 0x00F8:
+    case 0x014D: case 0x014F: case 0x01A1:
+    case 0x1ECD: case 0x1ECF: case 0x1ED1: case 0x1ED3: case 0x1ED5: case 0x1ED7: case 0x1ED9:
+    case 0x1EDB: case 0x1EDD: case 0x1EDF: case 0x1EE1: case 0x1EE3:
+      return 'o';
+    case 0x00D2: case 0x00D3: case 0x00D4: case 0x00D5: case 0x00D6: case 0x00D8:
+    case 0x014C: case 0x014E: case 0x01A0:
+    case 0x1ECC: case 0x1ECE: case 0x1ED0: case 0x1ED2: case 0x1ED4: case 0x1ED6: case 0x1ED8:
+    case 0x1EDA: case 0x1EDC: case 0x1EDE: case 0x1EE0: case 0x1EE2:
+      return 'O';
+    case 0x00F9: case 0x00FA: case 0x00FB: case 0x00FC: case 0x0169: case 0x016B: case 0x01B0:
+    case 0x1EE5: case 0x1EE7: case 0x1EE9: case 0x1EEB: case 0x1EED: case 0x1EEF: case 0x1EF1:
+      return 'u';
+    case 0x00D9: case 0x00DA: case 0x00DB: case 0x00DC: case 0x0168: case 0x016A: case 0x01AF:
+    case 0x1EE4: case 0x1EE6: case 0x1EE8: case 0x1EEA: case 0x1EEC: case 0x1EEE: case 0x1EF0:
+      return 'U';
+    case 0x00FD: case 0x00FF: case 0x1EF3: case 0x1EF5: case 0x1EF7: case 0x1EF9:
+      return 'y';
+    case 0x00DD: case 0x0178: case 0x1EF2: case 0x1EF4: case 0x1EF6: case 0x1EF8:
+      return 'Y';
+    case 0x00E7: return 'c';
+    case 0x00C7: return 'C';
+    case 0x00F1: return 'n';
+    case 0x00D1: return 'N';
+    default: return 0;
+  }
+}
+
+static int resolveGlyphFont(uint32_t& cp) {
+  int fi = pickFont(cp);
+  if (fi >= 0) return fi;
+  uint32_t base = fallbackBaseLatin(cp);
+  if (base != 0) {
+    fi = pickFont(base);
+    if (fi >= 0) {
+      cp = base;
+      return fi;
+    }
+  }
+  return -1;
+}
+
 // Huruf CJK/Hangul/kana memenuhi tinggi em, jadi terlihat lebih besar dari
 // huruf Latin pada ukuran yang sama -> diperkecil sedikit agar seimbang.
 static inline bool isWideScript(uint32_t cp) {
@@ -269,7 +337,7 @@ static Bounds measureRun(const char* str, float capPx) {
   const char* p = str;
   while (*p) {
     uint32_t cp = nextCodepoint(p);
-    int fi = pickFont(cp);
+    int fi = resolveGlyphFont(cp);
     if (fi < 0) continue;  // tidak ada font yang punya karakter ini
     const Glyph* g = getGlyph(fi, cp, capPx);
     if (!g) continue;
@@ -313,7 +381,7 @@ bool render(const char* str, float capPx, uint8_t** alpha, int16_t* w, int16_t* 
   const char* p = str;
   while (*p) {
     uint32_t cp = nextCodepoint(p);
-    int fi = pickFont(cp);
+    int fi = resolveGlyphFont(cp);
     if (fi < 0) continue;
     const Glyph* g = getGlyph(fi, cp, capPx);
     if (!g) continue;

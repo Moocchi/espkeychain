@@ -92,7 +92,7 @@ bool performRealFormat() {
     }
     Serial.printf("[SD] Format result: %d\n", res);
     delay(200);
-    SD.begin(SD_CS, SPI, 40000000, "/sd", 10);
+    SD.begin(SD_CS, SPI, 25000000, "/sd", 10);
     return res;
 }
 
@@ -169,7 +169,7 @@ void setup() {
     bool sdMounted = false;
     for (int attempt = 1; attempt <= 3; attempt++) {
         Serial.printf("[SD] Mount attempt %d/3...\n", attempt);
-        if (SD.begin(SD_CS, SPI, 40000000, "/sd", 10)) {
+        if (SD.begin(SD_CS, SPI, 25000000, "/sd", 10)) {
             sdMounted = true;
             break;
         }
@@ -183,12 +183,7 @@ void setup() {
 
     if (!sdMounted) {
         Serial.println("[SD] Mount FAILED after 3 attempts! Check: wiring, card format (FAT32), card inserted?");
-        canvas.fillScreen(0);
-        canvas.setCursor(10, 20);
-        canvas.println("SD CARD ERROR!");
-        canvas.setCursor(10, 35);
-        canvas.println("Check wiring/card");
-        canvasDisplay();
+        showStatusScreen("SD ERROR", "SD CARD ERROR!", "Check wiring / FAT32 card");
         delay(3000);
     } else {
         uint8_t cardType = SD.cardType();
@@ -221,19 +216,21 @@ void loop() {
     serialTransferPoll();
 
     // Layani request Wi-Fi HTTP jika AP sedang aktif (misal ditrigger via BLE atau menu)
+    if (SpotifyRemote.takeWifiStopRequest() && isWifiTransferActive()) {
+        wifiTransferStop();
+    }
     if (isWifiTransferActive()) {
         wifiTransferUpdate();
     }
 
     // Auto-dim backlight & auto-lockscreen saat idle di menu
     backlightUpdate();
-    if (!isWifiTransferActive() && !SpotifyRemote.isReceivingMedia() && lockscreenShouldAutoLock()) {
+    if (!isWifiTransferActive() && !SpotifyRemote.isTransferRequested() && lockscreenShouldAutoLock()) {
         runLockscreen();
         return;
     }
 
     // Auto-sync NTP state machine doesn't block
-    static bool wasReceivingMedia = false;
     static bool protoAutoEnter = false;
     bool nextTriggered = false;
     bool enterTriggered = false;
@@ -260,14 +257,52 @@ void loop() {
         enterTriggered = true;
     }
 
-    if (SpotifyRemote.isReceivingMedia() && !wasReceivingMedia) {
-        wasReceivingMedia = true;
+    // Deteksi otomatis saat HP meminta Wi-Fi Transfer via BLE (dari layar mana pun!)
+    if (SpotifyRemote.takeWifiApRequest()) {
         menuState = 0;
         menuIndex = 3;
-        enterTriggered = true; // Force enter WiFi Transfer Screen
+        enterTriggered = true;
         backlightWake();
     }
-    wasReceivingMedia = SpotifyRemote.isReceivingMedia();
+
+    // Deteksi otomatis saat HP mengirim file langsung lewat Bluetooth (BLE)
+    if (SpotifyRemote.isReceivingMedia()) {
+        backlightWake();
+        PsramCanvas16* bleCanvas = new PsramCanvas16(240, 240);
+        if (bleCanvas && bleCanvas->getBuffer()) {
+            unsigned long lastDraw = 0;
+            unsigned long finishedAt = 0;
+            int lastPct = -1;
+            while (true) {
+                backlightUpdate();
+                serialTransferPoll();
+                // Tulis ringbuffer BLE -> SD hanya di Core 1 (bebas bentrok SPI TFT!)
+                SpotifyRemote.processBleMediaTransfer();
+                bool active = SpotifyRemote.isReceivingMedia();
+                if (active) {
+                    finishedAt = 0;
+                } else {
+                    if (finishedAt == 0) finishedAt = millis();
+                    // Tunggu sebentar (1,2 dtk) kalau-kalau app lanjut mengirim file berikutnya!
+                    if (millis() - finishedAt > 1200) break;
+                }
+                int pct = SpotifyRemote.getMediaProgress();
+                if (pct != lastPct || (millis() - lastDraw > 250)) {
+                    lastPct = pct;
+                    lastDraw = millis();
+                    SpotifyRemote.drawBleReceivingScreen(bleCanvas);
+                    display.drawRGBBitmap(0, 0, bleCanvas->getBuffer(), 240, 240);
+                }
+                yield();
+            }
+        }
+        if (bleCanvas) delete bleCanvas;
+        listFolders();
+        lockscreenTouchActivity();
+        display.fillScreen(GC9A01A_BLACK);
+        drawMenu();
+        return;
+    }
 
     if (nextTriggered) {
         if (menuState == 0) {
@@ -350,28 +385,44 @@ void loop() {
             } else if (menuIndex == 3) {
                 // Mode Wi-Fi Transfer (Up Media via Wi-Fi)
                 wifiTransferStart();
-                GFXcanvas16* statusCanvas = new GFXcanvas16(240, 240);
+                PsramCanvas16* statusCanvas = new PsramCanvas16(240, 240);
                 display.fillScreen(GC9A01A_BLACK);
                 unsigned long lastDraw = 0;
+                String lastStatusShown = "";
+                int lastPctShown = -1;
                 while (isWifiTransferActive()) {
                     backlightUpdate();
-                    if (readButtonHeld()) {
+                    serialTransferPoll();
+                    if (readButtonHeld() || SpotifyRemote.takeWifiStopRequest()) {
+                        wifiTransferStop();
+                        break;
+                    }
+                    if (SpotifyRemote.isReceivingMedia()) {
                         wifiTransferStop();
                         break;
                     }
                     wifiTransferUpdate();
-                    if (millis() - lastDraw > 120) {
+                    String curStat = getWifiTransferStatus();
+                    int curPct = getWifiTransferProgress();
+                    if (statusCanvas && statusCanvas->getBuffer() &&
+                        (curStat != lastStatusShown || curPct != lastPctShown || (millis() - lastDraw > 600))) {
+                        lastStatusShown = curStat;
+                        lastPctShown = curPct;
                         lastDraw = millis();
                         drawWifiTransferScreen(statusCanvas);
                         display.drawRGBBitmap(0, 0, statusCanvas->getBuffer(), 240, 240);
                     }
                     yield();
                 }
-                delete statusCanvas;
+                if (statusCanvas) delete statusCanvas;
+                listFolders();
+                lockscreenTouchActivity();
                 display.fillScreen(GC9A01A_BLACK);
                 menuState = 0;
                 menuIndex = 0;
-                drawMenu();
+                if (!SpotifyRemote.isReceivingMedia()) {
+                    drawMenu();
+                }
             } else if (menuIndex == 4) {
                 // Spotify Remote — pilih UI 1 (Classic) atau UI 2 (Watch Music UI 60 FPS) sesuai Settings!
                 if (getMusicUiStyle() == 2) {
@@ -401,7 +452,7 @@ void loop() {
                             for (int k = 0; k < nr; k++) pushCanvasRows(spotifyCanvas, ry[k], rh[k]);
                             SpotifyRemote.debugPushTime(micros() - tp, nr == 1 && rh[0] == 240);
                         }
-                        if (SpotifyRemote.exitRequested()) break;
+                        if (SpotifyRemote.exitRequested() || SpotifyRemote.isTransferRequested()) break;
                         yield();
                     }
                     SpotifyRemote.leaveScreen();
@@ -420,13 +471,7 @@ void loop() {
                     SettingsExitAction act = runSettingsUi(settingsIdx);
                     if (act == SETTINGS_ACT_WIFI) {
                         // WiFi Settings -> Scan and go to menuState 3
-                        display.fillScreen(GC9A01A_BLACK);
-                        canvas.fillScreen(0);
-                        int16_t x1, y1; uint16_t w, h;
-                        canvas.getTextBounds("Scanning WiFi...", 0, 0, &x1, &y1, &w, &h);
-                        canvas.setCursor((SCREEN_WIDTH - w) / 2, 40);
-                        canvas.println("Scanning WiFi...");
-                        canvasDisplay();
+                        showStatusScreen("WIFI", "Scanning WiFi...", "Mohon tunggu sebentar");
 
                         WiFi.mode(WIFI_STA);
                         WiFi.scanDelete();
@@ -443,24 +488,8 @@ void loop() {
                         break;
                     } else if (act == SETTINGS_ACT_BT) {
                         // BT Settings -> Show message, lalu kembali ke Settings!
-                        display.fillScreen(GC9A01A_BLACK);
-                        canvas.fillScreen(0);
-                        canvas.setTextSize(1);
-                        canvas.setTextColor(1);
-                        int16_t x1, y1; uint16_t w, h;
-                        canvas.getTextBounds("Open from app", 0, 0, &x1, &y1, &w, &h);
-                        canvas.setCursor((SCREEN_WIDTH - w) / 2, 40);
-                        canvas.println("Open from app");
-
-                        canvas.getTextBounds("to connect to", 0, 0, &x1, &y1, &w, &h);
-                        canvas.setCursor((SCREEN_WIDTH - w) / 2, 55);
-                        canvas.println("to connect to");
-
-                        canvas.getTextBounds("bluetooth", 0, 0, &x1, &y1, &w, &h);
-                        canvas.setCursor((SCREEN_WIDTH - w) / 2, 70);
-                        canvas.println("bluetooth");
-
-                        canvasDisplay();
+                        showStatusScreen("BLUETOOTH", "Open Ganci App on phone", "to connect via Bluetooth",
+                                         SpotifyRemote.isConnected() ? "Status: Connected" : "Status: Standby");
                         delay(2500);
                         continue; // Kembali langsung ke Settings di posisi Bluetooth
                     } else if (act == SETTINGS_ACT_MEDIA_RECV) {
@@ -478,18 +507,7 @@ void loop() {
                 }
             } else if (menuIndex == 6) {
                 // Format SD Card
-                canvas.fillScreen(0);
-                canvas.setTextSize(1);
-                canvas.setTextColor(1);
-                canvas.setCursor(0, 5);
-                canvas.println("FORMAT SD CARD?");
-                canvas.setCursor(0, 20);
-                canvas.println("ALL DATA WILL BE");
-                canvas.setCursor(0, 30);
-                canvas.println("DELETED!");
-                canvas.setCursor(0, 45);
-                canvas.println("2xKlik=YA 1x=BATAL");
-                canvasDisplay();
+                showStatusScreen("FORMAT SD", "FORMAT SD CARD?", "ALL DATA WILL BE DELETED!", nullptr, "2x:YA | 1x:BATAL");
 
                 delay(300);
                 bool doFormat = false;
@@ -501,33 +519,19 @@ void loop() {
                 }
 
                 if (doFormat) {
-                    canvas.fillScreen(0);
-                    canvas.setCursor(10, 20);
-                    canvas.println("FORMATTING...");
-                    canvas.setCursor(10, 35);
-                    canvas.println("Please wait");
-                    canvasDisplay();
+                    showStatusScreen("FORMAT SD", "FORMATTING...", "Please wait...");
 
                     bool ok = performRealFormat();
 
-                    canvas.fillScreen(0);
                     if (ok) {
-                        canvas.setCursor(10, 15);
-                        canvas.println("FORMAT DONE!");
                         if (SD.cardType() != CARD_NONE) {
-                            canvas.setCursor(10, 30);
-                            canvas.println("SD Card OK!");
+                            showStatusScreen("FORMAT SD", "FORMAT DONE!", "SD Card OK!");
                         } else {
-                            canvas.setCursor(10, 30);
-                            canvas.println("Tekan RESET");
-                            canvas.setCursor(10, 40);
-                            canvas.println("untuk apply.");
+                            showStatusScreen("FORMAT SD", "FORMAT DONE!", "Tekan RESET untuk apply.");
                         }
                     } else {
-                        canvas.setCursor(10, 28);
-                        canvas.println("FORMAT FAILED!");
+                        showStatusScreen("FORMAT SD", "FORMAT FAILED!");
                     }
-                    canvasDisplay();
                     delay(3000);
                 }
                 menuState = 0;
@@ -535,21 +539,8 @@ void loop() {
                 drawMenu();
             } else if (menuIndex == 7) {
                 // Reset System
-                canvas.fillScreen(0);
-                canvas.setTextSize(1);
-                canvas.setTextColor(1);
-                int16_t x1, y1; uint16_t w, h;
-                canvas.getTextBounds("Rebooting...", 0, 0, &x1, &y1, &w, &h);
-                canvas.setCursor((SCREEN_WIDTH - w) / 2, 28);
-                canvas.println("Rebooting...");
-                canvasDisplay();
-                delay(1000);
-
-                // Clear RTC Time before rebooting so it doesn't retain corrupted time
-                canvas.setCursor(0, 45);
-                canvas.println("Wait...");
-                canvasDisplay();
-                delay(2000);
+                showStatusScreen("REBOOT", "Rebooting...", "Please wait...");
+                delay(1800);
                 ESP.restart();
             } else if (menuIndex == 8) {
                 // Proto Menu (Rotary Dial di sisi kiri)
@@ -638,22 +629,12 @@ void loop() {
                 drawMenu();
             } else {
                 String ssid = wifiList[menuIndex];
-                // Fungsi untuk refresh tampilan OLED password entry
-                String ssidDisplay = ssid.length() > 14 ? ssid.substring(0, 13) + "..." : ssid;
+                String ssidDisplay = ssid.length() > 18 ? ssid.substring(0, 16) + ".." : ssid;
                 auto refreshPassScreen = [&](const String& p) {
-                    canvas.fillScreen(0);
-                    canvas.setTextSize(1);
-                    canvas.setTextColor(1);
-                    canvas.setCursor(0, 10);
-                    canvas.print("SSID : "); canvas.println(ssidDisplay);
-                    canvas.setCursor(0, 24);
-                    canvas.print("PASS : ");
-                    for (int k = 0; k < (int)p.length(); k++) canvas.print("*");
-                    canvas.setCursor(0, 44);
-                    canvas.println("(Serial Monitor)");
-                    canvas.setCursor(0, 54);
-                    canvas.println("2x Klik = Batal");
-                    canvasDisplay();
+                    String l1 = "SSID: " + ssidDisplay;
+                    String stars = "PASS: ";
+                    for (int k = 0; k < (int)p.length(); k++) stars += '*';
+                    showStatusScreen("WIFI PASS", l1.c_str(), stars.c_str(), "Ketik di Serial Monitor", "2x:Batal");
                 };
                 String pass = "";
                 refreshPassScreen(pass);
@@ -687,25 +668,14 @@ void loop() {
 
                 pass.trim();
                 if (pass.length() > 0) {
-                    canvas.fillScreen(0);
-                    int16_t x1, y1; uint16_t w, h;
-                    canvas.getTextBounds("Connecting...", 0, 0, &x1, &y1, &w, &h);
-                    canvas.setCursor((SCREEN_WIDTH - w) / 2, 28);
-                    canvas.println("Connecting...");
-                    canvasDisplay();
+                    showStatusScreen("WIFI", "Connecting...", ssidDisplay.c_str());
 
                     bool success = connectToNewWiFi(ssid, pass);
-                    canvas.fillScreen(0);
                     if (success) {
-                        canvas.getTextBounds("Connected!", 0, 0, &x1, &y1, &w, &h);
-                        canvas.setCursor((SCREEN_WIDTH - w) / 2, 28);
-                        canvas.println("Connected!");
+                        showStatusScreen("WIFI", "Connected!", ssidDisplay.c_str());
                     } else {
-                        canvas.getTextBounds("Failed!", 0, 0, &x1, &y1, &w, &h);
-                        canvas.setCursor((SCREEN_WIDTH - w) / 2, 28);
-                        canvas.println("Failed!");
+                        showStatusScreen("WIFI", "Connection Failed!", "Cek password WiFi");
                     }
-                    canvasDisplay();
                     delay(2000);
                 }
 
@@ -773,6 +743,18 @@ void loop() {
         if (menuState == 0) {
             // Tahan tombol di Main Menu -> kembali ke Lockscreen
             runLockscreen();
+        } else if (menuState == 1) {
+            menuState = 0;
+            menuIndex = 2; // Return to Tampilkan Media in main menu
+            drawMenu();
+        } else if (menuState == 2) {
+            menuState = 1;
+            menuIndex = 0;
+            drawMenu();
+        } else if (menuState == 3) {
+            menuState = 0;
+            menuIndex = 5; // Return to Settings in main menu
+            drawMenu();
         } else if (menuState == 4) {
             display.fillScreen(GC9A01A_BLACK);
             menuState = 0;

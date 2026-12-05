@@ -3,6 +3,7 @@
 #include "../ui/ui_canvas.h"
 #include "../ui/backlight.h"
 #include "../input/input.h"
+#include "SpotifyRemote.h"
 
 #define QOI_MALLOC(sz) ps_malloc(sz)
 #define QOI_FREE(p)    free(p)
@@ -215,14 +216,9 @@ void showBinFile(String filename) {
     String fmt = isQoi ? "QOI Image" : getBinFormatName(fSize);
     Serial.println("MEDIA: Detected Format: " + fmt);
 
-    // Show format on OLED briefy
-    canvas.fillScreen(0);
-    canvas.setCursor(10, 20);
-    canvas.println("Playing MEDIA:");
-    canvas.setCursor(10, 35);
-    canvas.println(fmt);
-    canvasDisplay();
-    delay(800);
+    // Show format on screen briefly
+    showStatusScreen("MEDIA", "Playing MEDIA:", fmt.c_str());
+    delay(650);
 
     uint16_t* imgBuf = (uint16_t*)ps_malloc(115200); // 240x240x2
     if (!imgBuf) { Serial.println("MEDIA: OOM!"); f.close(); return; }
@@ -234,7 +230,11 @@ void showBinFile(String filename) {
 
     Serial.println("MEDIA: done. Tahan BOOT 500ms = kembali.");
     resetButtonHold();
-    while (true) { delay(10); backlightUpdate(); if (readButtonHeld()) break; }
+    while (true) {
+        delay(10);
+        backlightUpdate();
+        if (readButtonHeld() || SpotifyRemote.isTransferRequested()) break;
+    }
     display.fillScreen(GC9A01A_BLACK);
 }
 
@@ -245,12 +245,7 @@ void playBinFrames(String selection) {
 
     if (currentlyLoadedFolder != fullPath) {
         clearPSRAMCache();
-        canvas.fillScreen(0);
-        canvas.setCursor(10, 20);
-        canvas.println("Loading PSRAM...");
-        canvas.setCursor(10, 30);
-        canvas.println(folder);
-        canvasDisplay();
+        showStatusScreen("MEDIA", "Loading PSRAM...", folder.c_str());
 
         String seqExt = "";
         int frameCount = 0;
@@ -301,9 +296,8 @@ void playBinFrames(String selection) {
                 if (i == 0) {
                     String fmt = isQoiSeq ? "QOI Anim" : getBinFormatName(fSize);
                     Serial.println("PSRAM: Anim Format: " + fmt);
-                    canvas.setCursor(10, 45);
-                    canvas.print("Fmt: "); canvas.println(fmt);
-                    canvasDisplay();
+                    String fmtLine = "Fmt: " + fmt;
+                    showStatusScreen("MEDIA", "Loading PSRAM...", folder.c_str(), fmtLine.c_str());
                 }
 
                 psramFrames[i] = (uint16_t*)ps_malloc(115200);
@@ -401,12 +395,12 @@ void playBinFrames(String selection) {
         nextFrameTime += binDelayMs;
 
         // Always check button at least once per frame, even if draw time is long
-        if (readButtonHeld()) exitBin = true;
+        if (readButtonHeld() || SpotifyRemote.isTransferRequested()) exitBin = true;
 
         // Precise jitter-free wait using absolute future time
         while (!exitBin && (millis() < nextFrameTime)) {
             yield(); // Let system headers run
-            if (readButtonHeld()) {
+            if (readButtonHeld() || SpotifyRemote.isTransferRequested()) {
                 exitBin = true;
                 break;
             }

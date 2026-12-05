@@ -538,6 +538,10 @@ int runProtoMenu(int initialIndex) {
 
     while (true) {
         backlightUpdate();
+        if (SpotifyRemote.isTransferRequested()) {
+            chosen = -1;
+            break;
+        }
 
         if (lockscreenShouldAutoLock()) {
             // Oper frameBuf agar swipe-up unlock langsung me-reveal Proto Menu di bawahnya!

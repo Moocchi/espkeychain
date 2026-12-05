@@ -1,4 +1,5 @@
 #include "clock_life.h"
+#include "SpotifyRemote.h"
 #include <WiFi.h>
 #include <time.h>
 #include <Preferences.h>
@@ -357,6 +358,9 @@ void runClockLife() {
 
     while (true) {
         backlightUpdate();
+        if (SpotifyRemote.isTransferRequested()) {
+            break;
+        }
         if (readButtonHeld()) {
             break; // Tahan tombol untuk keluar ke Menu
         }

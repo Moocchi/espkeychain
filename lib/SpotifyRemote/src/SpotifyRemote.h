@@ -76,12 +76,19 @@ public:
 
     // BLE Status & Info
     bool isConnected();
+    bool isTimeSyncedByBle();
+    uint32_t getBleTimeSyncVersion();
     String getDeviceName();
     bool isReceivingMedia();
+    bool isTransferRequested();
+    bool takeWifiApRequest();
+    bool takeWifiStopRequest();
+    void processBleMediaTransfer();
     int getMediaProgress();
 
-    // Draw BLE status screen (used for Up Media / BLE Ready screen)
+    // Draw BLE status / receiving screens
     void drawBleStatusScreen(Adafruit_GFX* display);
+    void drawBleReceivingScreen(Adafruit_GFX* display);
 };
 
 extern SpotifyRemoteClass SpotifyRemote;

@@ -1500,7 +1500,7 @@ void runProtoMusic() {
         backlightUpdate();
         serialTransferPoll();
         if (isWifiTransferActive()) wifiTransferUpdate();
-        if (SpotifyRemote.isReceivingMedia()) break;
+        if (SpotifyRemote.isTransferRequested()) break;
 
         // 1. Input 1 tombol (1x = pindah fokus, 2x = eksekusi / toggle lirik, Tahan = keluar)
         if (readButtonHeld()) {

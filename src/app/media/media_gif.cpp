@@ -1,4 +1,5 @@
 #include "media_gif.h"
+#include "SpotifyRemote.h"
 #include "../core/app_state.h"
 #include "../ui/ui_canvas.h"
 #include "../ui/backlight.h"
@@ -475,29 +476,16 @@ void showGifFile(String filename) {
         Serial.printf("GIF: source canvas=%ux%u\n", srcW, srcH);
         if (srcW > MAX_WIDTH) {
             Serial.printf("GIF: Unsupported width %u (AnimatedGIF max %d).\n", srcW, MAX_WIDTH);
-            canvas.fillScreen(0);
-            canvas.setCursor(10, 20);
-            canvas.println("GIF TOO WIDE");
-            canvas.setCursor(10, 35);
-            canvas.print(srcW);
-            canvas.print(" > ");
-            canvas.println(MAX_WIDTH);
-            canvasDisplay();
+            char dimBuf[32];
+            snprintf(dimBuf, sizeof(dimBuf), "%u > %d px", srcW, MAX_WIDTH);
+            showStatusScreen("GIF ERROR", "GIF TOO WIDE", dimBuf);
             delay(1200);
             return;
         }
     }
 
-    canvas.fillScreen(0);
-    canvas.setCursor(10, 20);
-    canvas.println("Playing GIF:");
-    canvas.setCursor(10, 35);
-    String shortName = path.length() > 17 ? "..." + path.substring(path.length() - 14) : path;
-    canvas.println(shortName);
-    canvasDisplay();
-    delay(500);
-
-    display.fillScreen(GC9A01A_BLACK);
+    String shortName = path.length() > 22 ? "..." + path.substring(path.length() - 19) : path;
+    showStatusScreen("MEDIA", "Loading GIF...", shortName.c_str());
 
     uint32_t prevCpuMhz = getCpuFrequencyMhz();
     if (prevCpuMhz < 240) {
@@ -558,12 +546,7 @@ void showGifFile(String filename) {
 
     if (!opened) {
         Serial.printf("GIF: Failed to open/decode (err=%d %s): %s\n", openErr, gifErrorToString(openErr), path.c_str());
-        canvas.fillScreen(0);
-        canvas.setCursor(10, 25);
-        canvas.println("GIF OPEN FAILED");
-        canvas.setCursor(10, 40);
-        canvas.println(gifErrorToString(openErr));
-        canvasDisplay();
+        showStatusScreen("GIF ERROR", "GIF OPEN FAILED", gifErrorToString(openErr));
         delay(1200);
 
         if (turboOk) gifPlayer.freeTurboBuf(gifPsramFree);
@@ -581,6 +564,8 @@ void showGifFile(String filename) {
     } else {
         gifDrawOffsetX = (240 - canvasW) / 2;
         gifDrawOffsetY = (240 - canvasH) / 2;
+        // Bersihkan latar hitam hanya jika ukuran GIF lebih kecil dari 240x240
+        display.fillScreen(GC9A01A_BLACK);
     }
     Serial.printf("GIF: canvas=%dx%d offset=(%d,%d)\n", canvasW, canvasH, gifDrawOffsetX, gifDrawOffsetY);
     if (gifFpsOverride > 0) {
@@ -610,7 +595,7 @@ void showGifFile(String filename) {
 
         // Tetap polling tombol tiap iterasi frame agar hold bisa terdeteksi
         // walau tidak ada waktu tunggu (mis. decode lambat, waitMs = 0).
-        if (readButtonHeld()) {
+        if (readButtonHeld() || SpotifyRemote.isTransferRequested()) {
             exitGif = true;
             break;
         }
@@ -647,7 +632,7 @@ void showGifFile(String filename) {
             flushGifComposeDirtyRect();
         }
 
-        if (readButtonHeld()) {
+        if (readButtonHeld() || SpotifyRemote.isTransferRequested()) {
             exitGif = true;
             break;
         }

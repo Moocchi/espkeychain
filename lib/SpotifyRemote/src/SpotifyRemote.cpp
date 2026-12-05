@@ -6,6 +6,8 @@
 #include <FS.h>
 #include <esp_heap_caps.h>
 #include <math.h>
+#include <time.h>
+#include <sys/time.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
@@ -35,6 +37,7 @@
 #define CHR_DEV_NAME      "12345678-1234-1234-1234-1234567890c1"
 #define CHR_SYS_INFO      "12345678-1234-1234-1234-1234567890c2"
 #define CHR_FILE_CMD      "12345678-1234-1234-1234-1234567890c3"
+#define CHR_TIME_SYNC     "12345678-1234-1234-1234-1234567890c4"
 
 #define MEDIA_SVC_UUID    "12345678-1234-1234-1234-1234567890f0"
 #define CHR_MEDIA_START   "12345678-1234-1234-1234-1234567890f1"
@@ -48,6 +51,8 @@ static uint16_t bleConnHandle = 0xFFFF;   // handle koneksi aktif (untuk ubah pa
 static bool bleConnected = false;
 static volatile uint32_t bleDisconnectMs = 0; // timestamp saat BT terakhir terputus (0 = terhubung / belum pernah putus)
 static constexpr uint32_t BT_DISCONNECT_BG_MS = 5000UL;
+static volatile bool     bleTimeSynced = false;
+static volatile uint32_t bleTimeSyncVer = 0;
 static String currentDeviceName = "Moocchi esp";
 
 static inline bool isBtBgExpired() {
@@ -55,12 +60,36 @@ static inline bool isBtBgExpired() {
   return (!bleConnected && d != 0 && (millis() - d) >= BT_DISCONNECT_BG_MS);
 }
 
-// ─── Media receive state ─────────────────────────────────────
-static bool receivingMedia = false;
+// ─── Media receive state (thread-safe PSRAM ringbuffer -> SD ditulis hanya di Core 1!) ───
+static volatile bool receivingMedia = false;
+static volatile bool wifiApRequested = false;
+static volatile bool wifiStopRequested = false;
 static File mediaFile;
 static uint32_t mediaTotalBytes = 0;
-static uint32_t mediaReceivedBytes = 0;
+static volatile uint32_t mediaReceivedBytes = 0;
+static uint32_t mediaWrittenBytes = 0;
 static String mediaFileName = "";
+static NimBLECharacteristic* pFileCmdChr = nullptr;
+
+static portMUX_TYPE bleMediaMux = portMUX_INITIALIZER_UNLOCKED;
+static constexpr uint32_t BLE_RING_SIZE = 131072; // 128 KB di PSRAM
+static uint8_t* bleMediaRing = nullptr;
+static volatile uint32_t bleRingHead = 0;
+static volatile uint32_t bleRingTail = 0;
+static volatile bool pendingMediaStart = false;
+static volatile bool pendingMediaEnd = false;
+static volatile bool pendingMediaCancel = false;
+static volatile bool mediaRingOverflow = false;
+static bool mediaWriteErr = false;
+static char pendingMediaPathBuf[160] = {0};
+static volatile uint32_t pendingMediaTotal = 0;
+
+static void ensureBleMediaRing() {
+  if (!bleMediaRing) {
+    bleMediaRing = (uint8_t*)ps_malloc(BLE_RING_SIZE);
+    if (!bleMediaRing) bleMediaRing = (uint8_t*)malloc(BLE_RING_SIZE);
+  }
+}
 
 static uint16_t* albumArtBuf = nullptr;
 static uint32_t albumArtOffset = 0;
@@ -241,6 +270,41 @@ class DevNameCallback : public NimBLECharacteristicCallbacks {
   }
 };
 
+class TimeSyncCallback : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* pChr) override {
+    std::string val = pChr->getValue();
+    if (val.empty()) return;
+    // Format: "<epochMs>,<tzOffsetSec>" (contoh: "1796489388452,25200")
+    long long epochMs = 0;
+    long tzOffsetSec = 7L * 3600L; // default WIB UTC+7
+    int parsed = sscanf(val.c_str(), "%lld,%ld", &epochMs, &tzOffsetSec);
+    if (parsed >= 1 && epochMs > 1600000000000LL) {
+      // Set POSIX TZ (tanda POSIX terbalik: UTC+7 = "UTC-07:00")
+      int tzMin = (int)(tzOffsetSec / 60L);
+      char sign = (tzMin >= 0) ? '-' : '+';
+      int absMin = abs(tzMin);
+      char tzBuf[24];
+      snprintf(tzBuf, sizeof(tzBuf), "UTC%c%02d:%02d", sign, absMin / 60, absMin % 60);
+      setenv("TZ", tzBuf, 1);
+      tzset();
+
+      struct timeval tv;
+      tv.tv_sec  = (time_t)(epochMs / 1000LL);
+      tv.tv_usec = (suseconds_t)((epochMs % 1000LL) * 1000LL);
+      settimeofday(&tv, nullptr);
+
+      bleTimeSynced = true;
+      bleTimeSyncVer++;
+
+      struct tm t;
+      localtime_r(&tv.tv_sec, &t);
+      Serial.printf("[BLE Time] Synced: %02d:%02d:%02d %02d/%02d/%04d (%s)\n",
+                    t.tm_hour, t.tm_min, t.tm_sec,
+                    t.tm_mday, t.tm_mon + 1, t.tm_year + 1900, tzBuf);
+    }
+  }
+};
+
 class SysInfoCallback : public NimBLECharacteristicCallbacks {
   void onRead(NimBLECharacteristic* pChr) override {
     double totalMb = (double)SD.totalBytes() / (1024.0 * 1024.0);
@@ -293,13 +357,15 @@ class FileCmdCallback : public NimBLECharacteristicCallbacks {
       pChr->notify();
       Serial.println("[BLE] Sent [END]");
     } else if (cmd == "WIFI_ON") {
-      Serial.println("[BLE] Command WIFI_ON received -> Menyalakan Wi-Fi AP");
-      wifiTransferStart();
+      Serial.println("[BLE] Command WIFI_ON received -> Request buka menu Wi-Fi Transfer");
+      wifiStopRequested = false;
+      wifiApRequested = true;
       pChr->setValue(std::string("[WIFI_ON_OK]"));
       pChr->notify();
     } else if (cmd == "WIFI_OFF") {
-      Serial.println("[BLE] Command WIFI_OFF received -> Mematikan Wi-Fi AP");
-      wifiTransferStop();
+      Serial.println("[BLE] Command WIFI_OFF received -> Request matikan Wi-Fi AP");
+      wifiApRequested = false;
+      wifiStopRequested = true;
       pChr->setValue(std::string("[WIFI_OFF_OK]"));
       pChr->notify();
     } else if (cmd.startsWith("DEL|")) {
@@ -322,49 +388,68 @@ class MediaStartCallback : public NimBLECharacteristicCallbacks {
     info.trim();
     int comma = info.indexOf(',');
     if (comma != -1) {
-      mediaFileName = info.substring(0, comma);
-      mediaFileName.trim();
-      mediaTotalBytes = info.substring(comma + 1).toInt();
-      if (!mediaFileName.startsWith("/")) mediaFileName = "/" + mediaFileName;
-      if (SD.exists(mediaFileName)) SD.remove(mediaFileName);
-      mediaFile = SD.open(mediaFileName, FILE_WRITE);
-      if (mediaFile) {
-        receivingMedia = true;
-        mediaReceivedBytes = 0;
-        Serial.printf("[BLE Media] Start file: %s (size: %u)\n", mediaFileName.c_str(), mediaTotalBytes);
-      } else {
-        Serial.printf("[BLE Media] Failed to open %s for write!\n", mediaFileName.c_str());
-      }
+      String fname = info.substring(0, comma);
+      fname.trim();
+      uint32_t total = (uint32_t)info.substring(comma + 1).toInt();
+      if (!fname.startsWith("/")) fname = "/" + fname;
+
+      ensureBleMediaRing();
+      portENTER_CRITICAL(&bleMediaMux);
+      strncpy(pendingMediaPathBuf, fname.c_str(), sizeof(pendingMediaPathBuf) - 1);
+      pendingMediaPathBuf[sizeof(pendingMediaPathBuf) - 1] = '\0';
+      pendingMediaTotal = total;
+      mediaTotalBytes = total;
+      mediaReceivedBytes = 0;
+      bleRingHead = 0;
+      bleRingTail = 0;
+      mediaRingOverflow = false;
+      pendingMediaEnd = false;
+      pendingMediaCancel = false;
+      pendingMediaStart = true;
+      receivingMedia = true;
+      portEXIT_CRITICAL(&bleMediaMux);
+      Serial.printf("[BLE Media] Queued start: %s (size: %u)\n", fname.c_str(), total);
     }
   }
 };
 
 class MediaDataCallback : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* pChr) override {
-    if (receivingMedia && mediaFile) {
-      const uint8_t* data = (const uint8_t*)pChr->getValue().data();
-      size_t len = pChr->getValue().length();
-      mediaFile.write(data, len);
-      mediaReceivedBytes += len;
+    if (!receivingMedia || !bleMediaRing) return;
+    const uint8_t* data = (const uint8_t*)pChr->getValue().data();
+    size_t len = pChr->getValue().length();
+    if (len == 0) return;
+
+    portENTER_CRITICAL(&bleMediaMux);
+    uint32_t head = bleRingHead;
+    uint32_t tail = bleRingTail;
+    uint32_t used = (head >= tail) ? (head - tail) : (BLE_RING_SIZE - tail + head);
+    uint32_t freeSpace = (BLE_RING_SIZE - 1) - used;
+    if (len > freeSpace) {
+      mediaRingOverflow = true;
+      len = freeSpace;
     }
+    if (len > 0) {
+      uint32_t firstPart = min((uint32_t)len, BLE_RING_SIZE - head);
+      memcpy(bleMediaRing + head, data, firstPart);
+      if (len > firstPart) {
+        memcpy(bleMediaRing, data + firstPart, len - firstPart);
+      }
+      bleRingHead = (head + len) % BLE_RING_SIZE;
+    }
+    portEXIT_CRITICAL(&bleMediaMux);
   }
 };
 
 class MediaEndCallback : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* pChr) override {
-    if (receivingMedia && mediaFile) {
-      mediaFile.close();
-      const uint8_t* data = (const uint8_t*)pChr->getValue().data();
-      if (pChr->getValue().length() > 0 && data[0] == 1) {
-        Serial.printf("[BLE Media] Canceled file: %s\n", mediaFileName.c_str());
-        if (SD.exists(mediaFileName)) SD.remove(mediaFileName);
-        mediaFileName = "CANCELED";
-      } else {
-        Serial.printf("[BLE Media] Finished file: %s (%u bytes)\n", mediaFileName.c_str(), mediaReceivedBytes);
-        mediaFileName = "SELESAI";
-      }
-      receivingMedia = false;
-    }
+    if (!receivingMedia) return;
+    const uint8_t* data = (const uint8_t*)pChr->getValue().data();
+    bool canceled = (pChr->getValue().length() > 0 && data[0] == 1);
+    portENTER_CRITICAL(&bleMediaMux);
+    pendingMediaCancel = canceled;
+    pendingMediaEnd = true;
+    portEXIT_CRITICAL(&bleMediaMux);
   }
 };
 
@@ -514,6 +599,9 @@ void SpotifyRemoteClass::begin() {
   chrSysInfo->setCallbacks(new SysInfoCallback());
   auto chrFileCmd = pSvc->createCharacteristic(CHR_FILE_CMD, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::NOTIFY);
   chrFileCmd->setCallbacks(new FileCmdCallback());
+  pFileCmdChr = chrFileCmd;
+  auto chrTimeSync = pSvc->createCharacteristic(CHR_TIME_SYNC, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  chrTimeSync->setCallbacks(new TimeSyncCallback());
 
   pSvc->start();
   
@@ -1847,6 +1935,14 @@ bool SpotifyRemoteClass::isConnected() {
   return bleConnected;
 }
 
+bool SpotifyRemoteClass::isTimeSyncedByBle() {
+  return bleTimeSynced;
+}
+
+uint32_t SpotifyRemoteClass::getBleTimeSyncVersion() {
+  return bleTimeSyncVer;
+}
+
 String SpotifyRemoteClass::getDeviceName() {
   return currentDeviceName;
 }
@@ -1855,9 +1951,155 @@ bool SpotifyRemoteClass::isReceivingMedia() {
   return receivingMedia;
 }
 
+bool SpotifyRemoteClass::isTransferRequested() {
+  return receivingMedia || wifiApRequested;
+}
+
+bool SpotifyRemoteClass::takeWifiApRequest() {
+  if (!wifiApRequested) return false;
+  wifiApRequested = false;
+  return true;
+}
+
+bool SpotifyRemoteClass::takeWifiStopRequest() {
+  if (!wifiStopRequested) return false;
+  wifiStopRequested = false;
+  return true;
+}
+
+void SpotifyRemoteClass::processBleMediaTransfer() {
+  bool doStart = false;
+  char localPath[160] = {0};
+  uint32_t localTotal = 0;
+
+  portENTER_CRITICAL(&bleMediaMux);
+  if (pendingMediaStart) {
+    doStart = true;
+    pendingMediaStart = false;
+    strncpy(localPath, pendingMediaPathBuf, sizeof(localPath) - 1);
+    localTotal = pendingMediaTotal;
+  }
+  portEXIT_CRITICAL(&bleMediaMux);
+
+  if (doStart) {
+    if (mediaFile) {
+      mediaFile.close();
+    }
+    mediaFileName = String(localPath);
+    mediaTotalBytes = localTotal;
+    mediaWrittenBytes = 0;
+    mediaWriteErr = false;
+
+    int lastSlash = mediaFileName.lastIndexOf('/');
+    if (lastSlash > 0) {
+      String dir = mediaFileName.substring(0, lastSlash);
+      if (!SD.exists(dir)) SD.mkdir(dir);
+    }
+    if (SD.exists(mediaFileName)) SD.remove(mediaFileName);
+    mediaFile = SD.open(mediaFileName, FILE_WRITE);
+    if (!mediaFile) {
+      mediaWriteErr = true;
+      Serial.printf("[BLE Media] Failed to open %s for write!\n", mediaFileName.c_str());
+    } else {
+      Serial.printf("[BLE Media] Opened %s (expect %u bytes)\n", mediaFileName.c_str(), mediaTotalBytes);
+    }
+  }
+
+  if (bleMediaRing) {
+    static uint8_t chunkBuf[4096];
+    while (true) {
+      uint32_t toRead = 0;
+      portENTER_CRITICAL(&bleMediaMux);
+      uint32_t head = bleRingHead;
+      uint32_t tail = bleRingTail;
+      uint32_t avail = (head >= tail) ? (head - tail) : (BLE_RING_SIZE - tail + head);
+      if (avail > 0) {
+        toRead = min(avail, (uint32_t)sizeof(chunkBuf));
+        uint32_t firstPart = min(toRead, BLE_RING_SIZE - tail);
+        memcpy(chunkBuf, bleMediaRing + tail, firstPart);
+        if (toRead > firstPart) {
+          memcpy(chunkBuf + firstPart, bleMediaRing, toRead - firstPart);
+        }
+        bleRingTail = (tail + toRead) % BLE_RING_SIZE;
+      }
+      portEXIT_CRITICAL(&bleMediaMux);
+
+      if (toRead == 0) break;
+      if (mediaFile && !mediaWriteErr) {
+        size_t off = 0;
+        while (off < toRead) {
+          size_t n = mediaFile.write(chunkBuf + off, toRead - off);
+          if (n == 0) {
+            mediaWriteErr = true;
+            break;
+          }
+          off += n;
+        }
+        mediaWrittenBytes += (uint32_t)off;
+        mediaReceivedBytes = mediaWrittenBytes;
+      }
+    }
+  }
+
+  bool doEnd = false;
+  bool wasCancel = false;
+  bool hadOverflow = false;
+  portENTER_CRITICAL(&bleMediaMux);
+  if (pendingMediaEnd && bleRingHead == bleRingTail) {
+    doEnd = true;
+    pendingMediaEnd = false;
+    wasCancel = pendingMediaCancel;
+    hadOverflow = mediaRingOverflow;
+  }
+  portEXIT_CRITICAL(&bleMediaMux);
+
+  if (doEnd) {
+    if (mediaFile) {
+      mediaFile.flush();
+      mediaFile.close();
+    }
+
+    size_t actualOnDisk = 0;
+    if (!wasCancel && !mediaWriteErr && !hadOverflow) {
+      File chk = SD.open(mediaFileName, FILE_READ);
+      if (chk) {
+        actualOnDisk = chk.size();
+        chk.close();
+      }
+    }
+
+    bool ok = !wasCancel && !mediaWriteErr && !hadOverflow &&
+              (mediaWrittenBytes == mediaTotalBytes) &&
+              (actualOnDisk == mediaTotalBytes);
+
+    if (ok) {
+      Serial.printf("[BLE Media] Verified OK: %s (%u / %u bytes)\n",
+                    mediaFileName.c_str(), (unsigned)actualOnDisk, mediaTotalBytes);
+      mediaFileName = "SELESAI";
+    } else {
+      Serial.printf("[BLE Media] FAILED/CANCELED: %s (written=%u disk=%u expect=%u err=%d ovf=%d cancel=%d)\n",
+                    mediaFileName.c_str(), mediaWrittenBytes, (unsigned)actualOnDisk,
+                    mediaTotalBytes, mediaWriteErr ? 1 : 0, hadOverflow ? 1 : 0, wasCancel ? 1 : 0);
+      if (SD.exists(mediaFileName)) SD.remove(mediaFileName);
+      mediaFileName = wasCancel ? "CANCELED" : "GAGAL";
+    }
+
+    receivingMedia = false;
+
+    if (pFileCmdChr) {
+      pFileCmdChr->setValue(std::string(ok ? "[MEDIA_OK]" : "[MEDIA_ERR]"));
+      pFileCmdChr->notify();
+    }
+  }
+}
+
 int SpotifyRemoteClass::getMediaProgress() {
   if (mediaTotalBytes == 0) return 0;
   return (int)((mediaReceivedBytes * 100) / mediaTotalBytes);
+}
+
+void SpotifyRemoteClass::drawBleReceivingScreen(Adafruit_GFX* display) {
+  drawReceivingMedia(display);
 }
 
 void SpotifyRemoteClass::drawBleStatusScreen(Adafruit_GFX* display) {

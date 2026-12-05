@@ -12,6 +12,7 @@
 #include "backlight.h"
 #include "lockscreen.h"
 #include "proto_music.h"
+#include "ui_canvas.h"
 #include "SpotifyRemote.h"
 
 namespace {
@@ -48,8 +49,7 @@ static void pushRoundFrame(const uint16_t* buf, uint16_t* stripSram) {
 }
 
 static String trimShort(String s, int maxLen) {
-    if ((int)s.length() <= maxLen) return s;
-    return s.substring(0, maxLen - 2) + "..";
+    return utf8TrimChars(s, maxLen);
 }
 
 static void formatSettingLine(int idx, bool editing, const String& savedWifiSsid, char* out, size_t outSz) {
@@ -90,24 +90,32 @@ static void formatSettingLine(int idx, bool editing, const String& savedWifiSsid
             val = trimShort(bg, 11);
             break;
         }
-        case 7: {
+        case 7:
+            label = "Lock UI   : ";
+            val = (getLockUiStyle() == 2) ? "Horizon" : "Classic";
+            break;
+        case 8: {
             label = "Lock BG   : ";
             String lbg = getLockscreenBg();
             if (lbg.length() == 0) lbg = "Black";
             val = trimShort(lbg, 11);
             break;
         }
-        case 8: {
+        case 9: {
             label = "Lock After: ";
             uint16_t lsec = getLockTimeoutSec();
             val = (lsec == 0) ? "OFF" : (String(lsec) + "s");
             break;
         }
-        case 9:
+        case 10:
             label = "Dyn Color : ";
             val = getLockDynamicColor() ? "ON" : "OFF";
             break;
-        case 10: {
+        case 11:
+            label = "Time Sync : ";
+            val = (getBootSyncMode() == 0) ? "BT" : "WiFi";
+            break;
+        case 12: {
             label = "WiFi      : ";
             if (WiFi.status() == WL_CONNECTED) {
                 val = trimShort(WiFi.SSID(), 9) + " >";
@@ -132,7 +140,7 @@ static void formatSettingLine(int idx, bool editing, const String& savedWifiSsid
 }
 
 // Render tampilan teks sederhana ala Main Menu menggunakan seluruh layar 240x240 bulat
-static void renderTextSettings(GFXcanvas16& gfx, int selectedIdx, bool editMode, const String& savedWifiSsid) {
+static void renderTextSettings(PsramCanvas16& gfx, int selectedIdx, bool editMode, const String& savedWifiSsid) {
     gfx.fillScreen(GC9A01A_BLACK);
     gfx.setTextWrap(false);
     gfx.setTextSize(1);
@@ -145,12 +153,13 @@ static void renderTextSettings(GFXcanvas16& gfx, int selectedIdx, bool editMode,
     gfx.print(title);
     gfx.drawFastHLine(46, 30, SCREEN_SZ - 92, 0x4208);
 
-    // Semua 12 item tampil sekaligus rapi di layar 240x240 (tanpa scroll ribet!)
-    constexpr int LIST_X    = 35;
-    constexpr int START_Y   = 36;
-    constexpr int ROW_STEP  = 12;
+    // Semua 14 item tampil sekaligus rapi di layar 240x240 (tanpa scroll ribet!)
+    constexpr int LIST_X    = 37;
+    constexpr int START_Y   = 34;
+    constexpr int ROW_STEP  = 11;
 
-    char lineBuf[40];
+    char lineBuf[64];
+    int maxX = SCREEN_SZ - (LIST_X - 4) - 2;
     for (int i = 0; i < SETTINGS_ITEM_COUNT; i++) {
         int y = START_Y + i * ROW_STEP;
         bool sel = (i == selectedIdx);
@@ -160,32 +169,32 @@ static void renderTextSettings(GFXcanvas16& gfx, int selectedIdx, bool editMode,
 
         if (sel) {
             // Bar sorotan tipis ala menu teks klasik agar posisi kursor langsung jelas
-            gfx.fillRect(LIST_X - 4, y - 2, SCREEN_SZ - (LIST_X - 4) * 2, 11, GC9A01A_WHITE);
+            gfx.fillRect(LIST_X - 4, y - 1, SCREEN_SZ - (LIST_X - 4) * 2, 10, GC9A01A_WHITE);
             gfx.setTextColor(GC9A01A_BLACK);
             gfx.setCursor(LIST_X, y);
             gfx.print("> ");
-            gfx.print(lineBuf);
+            drawMenuString(gfx, LIST_X + 12, y, maxX, GC9A01A_BLACK, String(lineBuf));
         } else {
             gfx.setTextColor(0xCE59); // putih lembut untuk item non-aktif
             gfx.setCursor(LIST_X, y);
             gfx.print("  ");
-            gfx.print(lineBuf);
+            drawMenuString(gfx, LIST_X + 12, y, maxX, 0xCE59, String(lineBuf));
         }
     }
 
     // Garis tipis & petunjuk kontrol di bawah
-    gfx.drawFastHLine(44, 188, SCREEN_SZ - 88, 0x4208);
+    gfx.drawFastHLine(46, 190, SCREEN_SZ - 92, 0x4208);
     const char* hint = editMode ? "1x:Ubah | Hold:Save" : "1x:Next 2x:Edit Hold:Back";
     int hw = strlen(hint) * 6;
     gfx.setTextColor(0x9CD3);
-    gfx.setCursor((SCREEN_SZ - hw) / 2, 196);
+    gfx.setCursor((SCREEN_SZ - hw) / 2, 197);
     gfx.print(hint);
 }
 
 } // namespace
 
 SettingsExitAction runSettingsUi(int& startIdx) {
-    GFXcanvas16* gfx = new GFXcanvas16(SCREEN_SZ, SCREEN_SZ);
+    PsramCanvas16* gfx = new PsramCanvas16(SCREEN_SZ, SCREEN_SZ);
     uint16_t* stripSram = allocSramStrip();
     if (!gfx || !gfx->getBuffer()) {
         if (gfx) delete gfx;
@@ -235,7 +244,7 @@ SettingsExitAction runSettingsUi(int& startIdx) {
         backlightUpdate();
         serialTransferPoll();
         if (isWifiTransferActive()) wifiTransferUpdate();
-        if (SpotifyRemote.isReceivingMedia()) {
+        if (SpotifyRemote.isTransferRequested()) {
             result = SETTINGS_ACT_MEDIA_RECV;
             break;
         }
@@ -292,30 +301,34 @@ SettingsExitAction runSettingsUi(int& startIdx) {
                 } else if (selectedIdx == 6 && musicBgCount > 0) {
                     musicBgIdx = (musicBgIdx + 1) % musicBgCount;
                     SpotifyRemote.setDefaultBackground(musicBgOpts[musicBgIdx]);
-                } else if (selectedIdx == 7 && lockBgCount > 0) {
+                } else if (selectedIdx == 7) {
+                    setLockUiStyle(getLockUiStyle() == 2 ? 1 : 2);
+                } else if (selectedIdx == 8 && lockBgCount > 0) {
                     lockBgIdx = (lockBgIdx + 1) % lockBgCount;
                     setLockscreenBg(lockBgOpts[lockBgIdx]);
-                } else if (selectedIdx == 8) {
+                } else if (selectedIdx == 9) {
                     uint16_t cur = getLockTimeoutSec();
                     cur = (cur == 10) ? 15 : (cur == 15) ? 30 : (cur == 30) ? 0 : 10;
                     setLockTimeoutSec(cur);
-                } else if (selectedIdx == 9) {
+                } else if (selectedIdx == 10) {
                     setLockDynamicColor(!getLockDynamicColor());
+                } else if (selectedIdx == 11) {
+                    setBootSyncMode(getBootSyncMode() == 0 ? 1 : 0);
                 }
             }
             needDraw = true;
         } else if (btn == 2) {
             lockscreenTouchActivity();
             if (!editMode) {
-                if (selectedIdx == 10) {
+                if (selectedIdx == 12) {
                     result = SETTINGS_ACT_WIFI;
                     break;
-                } else if (selectedIdx == 11) {
+                } else if (selectedIdx == 13) {
                     result = SETTINGS_ACT_BT;
                     break;
                 } else {
                     if (selectedIdx == 6) loadMusicBgs();
-                    else if (selectedIdx == 7) loadLockBgs();
+                    else if (selectedIdx == 8) loadLockBgs();
                     editMode = true;
                     needDraw = true;
                 }

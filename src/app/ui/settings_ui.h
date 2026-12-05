@@ -2,7 +2,7 @@
 #define SETTINGS_UI_H
 
 // Jumlah total item di menu Settings
-static constexpr int SETTINGS_ITEM_COUNT = 12;
+static constexpr int SETTINGS_ITEM_COUNT = 14;
 
 enum SettingsExitAction {
     SETTINGS_ACT_EXIT = 0,     // Tahan tombol -> kembali ke Main Menu
