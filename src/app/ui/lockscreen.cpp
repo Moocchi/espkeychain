@@ -714,6 +714,183 @@ static void drawNightTwinkleStars(wg::Surface& s, float nightVis, float animSec,
     }
 }
 
+// Parameter siklus bintang jatuh malam (muncul berkala di langit gelap Horizon)
+constexpr float SHOOTING_CYCLE_SEC  = 6.8f;
+constexpr float SHOOTING_FIRST_SEC  = 1.2f; // kemunculan pertama ~1.2 dtk setelah masuk Horizon
+constexpr float SHOOTING_STREAK_DUR = 1.10f;
+constexpr float SHOOTING_TOTAL_DUR  = 1.75f; // termasuk blink bintang di ujung saat hampir hilang
+
+static bool isShootingStarActive(float animSec) {
+    float shifted = animSec - SHOOTING_FIRST_SEC;
+    if (shifted < 0.0f) return false;
+    float localT = fmodf(shifted, SHOOTING_CYCLE_SEC);
+    return localT <= SHOOTING_TOTAL_DUR;
+}
+
+// Bintang jatuh dengan garis anti-aliased fade dari ujung ke ujung + bintang 4-arah ngeblink di ujung akhir!
+static void drawNightShootingStar(wg::Surface& s, float nightVis, float animSec, uint8_t masterAlpha) {
+    if (nightVis <= 0.05f || masterAlpha < 6) return;
+
+    float shifted = animSec - SHOOTING_FIRST_SEC;
+    if (shifted < 0.0f) return;
+
+    int cycleIdx = (int)(shifted / SHOOTING_CYCLE_SEC);
+    float localT = shifted - (float)cycleIdx * SHOOTING_CYCLE_SEC;
+    if (localT < 0.0f || localT > SHOOTING_TOTAL_DUR) return;
+
+    struct MeteorPath {
+        float x0, y0;
+        float x1, y1;
+        uint8_t tint; // 0 = ice-white, 1 = lavender-white
+    };
+    static const MeteorPath PATHS[] = {
+        { 196.0f,  34.0f, 134.0f,  68.0f, 0 }, // kanan-atas meluncur ke kiri-bawah
+        { 104.0f,  26.0f,  44.0f,  64.0f, 1 }, // kiri-atas meluncur miring
+        { 138.0f,  24.0f, 198.0f,  62.0f, 0 }, // tengah-atas ke kanan
+        {  44.0f, 134.0f,  98.0f, 166.0f, 1 }, // sudut kiri-bawah langit gelap
+    };
+    constexpr int NUM_PATHS = sizeof(PATHS) / sizeof(PATHS[0]);
+    const MeteorPath& mp = PATHS[cycleIdx % NUM_PATHS];
+
+    const float baseScale = nightVis * ((float)masterAlpha / 255.0f);
+    const uint16_t coreCol = wg::rgb(252, 253, 255);
+    const uint16_t glowCol = (mp.tint == 0) ? wg::rgb(176, 208, 255) : wg::rgb(214, 186, 255);
+
+    const float dx = mp.x1 - mp.x0;
+    const float dy = mp.y1 - mp.y0;
+    const float pathLen = sqrtf(dx * dx + dy * dy);
+    if (pathLen < 1.0f) return;
+    const float ux = dx / pathLen;
+    const float uy = dy / pathLen;
+
+    // ─── Fase 1: Garis meteor anti-aliased yang fade halus dari ujung ke ujung ───
+    if (localT < SHOOTING_STREAK_DUR) {
+        float u = localT / SHOOTING_STREAK_DUR; // 0..1
+        // Ease-out alami: meluncur cepat lalu melambat lembut menjelang titik akhir
+        float inv = 1.0f - u;
+        float pHead = 1.0f - inv * inv * (1.0f - 0.25f * u);
+        // Panjang ekor mengembang di tengah lintasan lalu menyusut ke ujung saat mau hilang
+        float tailSpan = 0.48f * sinf(u * 3.14159265f);
+        float pTail = max(0.0f, pHead - tailSpan);
+
+        float segLen = (pHead - pTail) * pathLen;
+        if (segLen > 1.0f) {
+            float sx0 = mp.x0 + dx * pTail;
+            float sy0 = mp.y0 + dy * pTail;
+            float sx1 = mp.x0 + dx * pHead;
+            float sy1 = mp.y0 + dy * pHead;
+
+            // Envelope kemunculan & kepudaran keseluruhan garis
+            float env = sinf(u * 3.14159265f);
+            env = powf(clamp01(env), 0.72f);
+
+            int bx0 = max(0, (int)floorf(min(sx0, sx1) - 3.0f));
+            int bx1 = min(s.w - 1, (int)ceilf(max(sx0, sx1) + 3.0f));
+            int by0 = max(0, (int)floorf(min(sy0, sy1) - 3.0f));
+            int by1 = min(s.h - 1, (int)ceilf(max(sy0, sy1) + 3.0f));
+
+            for (int py = by0; py <= by1; py++) {
+                float fy = (float)py + 0.5f - sy0;
+                uint16_t* row = &s.buf[py * s.w];
+                for (int px = bx0; px <= bx1; px++) {
+                    float fx = (float)px + 0.5f - sx0;
+                    float proj = fx * ux + fy * uy;
+                    if (proj < -1.8f || proj > segLen + 1.8f) continue;
+
+                    float tSeg = clamp01(proj / segLen); // 0 = ujung ekor belakang, 1 = ujung depan
+                    float pxNear = clamp01(proj / segLen) * segLen;
+                    float ex = fx - ux * pxNear;
+                    float ey = fy - uy * pxNear;
+                    float dist = sqrtf(ex * ex + ey * ey);
+                    if (dist >= 2.6f) continue;
+
+                    // Fade dari ujung ke ujung: 0 di ekor (tSeg=0) -> puncak terang ~0.72 -> 0 halus di ujung depan (tSeg=1)
+                    float endFade = sinf(tSeg * 3.14159265f);
+                    float headBias = 0.55f + 0.45f * tSeg;
+                    float longitudinal = powf(clamp01(endFade), 0.78f) * headBias;
+
+                    // Lebar garis meruncing di kedua ujung
+                    float coreRad = 0.35f + 0.55f * endFade;
+                    float glowRad = 1.15f + 1.25f * endFade;
+
+                    float coreCov = clamp01((coreRad + 0.55f - dist) / 0.85f);
+                    float glowCov = clamp01((glowRad - dist) / glowRad);
+
+                    uint8_t glowA = (uint8_t)min(255.0f, glowCov * glowCov * longitudinal * env * baseScale * 145.0f);
+                    if (glowA > 3) {
+                        row[px] = wg::blend(row[px], glowCol, glowA);
+                    }
+                    uint8_t coreA = (uint8_t)min(255.0f, coreCov * longitudinal * env * baseScale * 248.0f);
+                    if (coreA > 3) {
+                        row[px] = wg::blend(row[px], coreCol, coreA);
+                    }
+                }
+            }
+        }
+    }
+
+    // ─── Fase 2: Saat sudah mau hilang, di ujung akhir muncul bintang ngeblink! ───
+    constexpr float BLINK_START = 0.76f;
+    constexpr float BLINK_DUR   = SHOOTING_TOTAL_DUR - BLINK_START; // ~0.99 detik
+    if (localT >= BLINK_START && localT <= SHOOTING_TOTAL_DUR) {
+        float bt = (localT - BLINK_START) / BLINK_DUR; // 0..1
+        // Muncul cepat lalu meredup lembut sambil kedip 2x (sparkle blink!)
+        float env = (bt < 0.22f) ? smoother01(bt / 0.22f) : (1.0f - smoother01((bt - 0.22f) / 0.78f));
+        float pulse = 0.58f + 0.42f * fabsf(sinf(bt * 3.14159265f * 2.5f));
+        float blink = clamp01(env * pulse);
+
+        if (blink > 0.02f) {
+            float bx = mp.x1;
+            float by = mp.y1;
+
+            // Halo lembut bintang
+            uint8_t haloA = (uint8_t)min(255.0f, blink * baseScale * 115.0f);
+            if (haloA > 4) {
+                wg::fillCircle(s, bx, by, 2.2f + 2.6f * blink, glowCol, haloA);
+            }
+
+            // Inti bintang putih terang
+            uint8_t coreA = (uint8_t)min(255.0f, blink * baseScale * 255.0f);
+            if (coreA > 6) {
+                wg::fillCircle(s, bx, by, 0.95f + 0.75f * blink, coreCol, coreA);
+            }
+
+            // Sinar 4-arah tajam (kilau bintang ngeblink yang mengembang & menguncup)
+            float rayLen = 2.0f + 5.2f * blink;
+            int ix = (int)lroundf(bx);
+            int iy = (int)lroundf(by);
+            int maxD = (int)ceilf(rayLen);
+            for (int d = 1; d <= maxD; d++) {
+                float frac = 1.0f - ((float)d / (rayLen + 0.5f));
+                if (frac <= 0.0f) continue;
+                uint8_t ra = (uint8_t)min(255.0f, frac * frac * blink * baseScale * 235.0f);
+                if (ra <= 4) continue;
+                if (ix - d >= 0 && iy >= 0 && iy < s.h)  s.buf[iy * s.w + (ix - d)] = wg::blend(s.buf[iy * s.w + (ix - d)], coreCol, ra);
+                if (ix + d < s.w && iy >= 0 && iy < s.h) s.buf[iy * s.w + (ix + d)] = wg::blend(s.buf[iy * s.w + (ix + d)], coreCol, ra);
+                if (iy - d >= 0 && ix >= 0 && ix < s.w)  s.buf[(iy - d) * s.w + ix] = wg::blend(s.buf[(iy - d) * s.w + ix], coreCol, ra);
+                if (iy + d < s.h && ix >= 0 && ix < s.w) s.buf[(iy + d) * s.w + ix] = wg::blend(s.buf[(iy + d) * s.w + ix], coreCol, ra);
+            }
+
+            // Kilau diagonal 45 derajat mungil saat puncak blink
+            if (blink > 0.35f) {
+                float diagScale = (blink - 0.35f) / 0.65f;
+                for (int d = 1; d <= 2; d++) {
+                    uint8_t da = (uint8_t)min(255.0f, diagScale * (d == 1 ? 140.0f : 60.0f) * baseScale);
+                    if (da <= 4) continue;
+                    const int ox[4] = { -d,  d, -d,  d };
+                    const int oy[4] = { -d, -d,  d,  d };
+                    for (int k = 0; k < 4; k++) {
+                        int px = ix + ox[k], py = iy + oy[k];
+                        if (px >= 0 && px < s.w && py >= 0 && py < s.h) {
+                            s.buf[py * s.w + px] = wg::blend(s.buf[py * s.w + px], glowCol, da);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void renderHorizonLockFrame(uint16_t* frameBuf, const uint16_t* bgBuf,
                                    const struct tm& t, bool btConnected,
                                    float hourF, float animSec, uint8_t masterAlpha) {
@@ -732,8 +909,10 @@ static void renderHorizonLockFrame(uint16_t* frameBuf, const uint16_t* bgBuf,
         return (uint8_t)(((uint16_t)a * masterAlpha) / 255);
     };
 
-    // 0. Bintang-bintang kecil blink-blink saat malam hari (muncul halus mulai 18:15, hilang saat fajar)
-    drawNightTwinkleStars(s, evalNightStarVis(hourF), animSec, masterAlpha);
+    // 0. Bintang-bintang kecil blink-blink + bintang jatuh saat malam hari (muncul halus mulai 18:15, hilang saat fajar)
+    float nightVis = evalNightStarVis(hourF);
+    drawNightTwinkleStars(s, nightVis, animSec, masterAlpha);
+    drawNightShootingStar(s, nightVis, animSec, masterAlpha);
 
     // 1. Titik cahaya mungil di jam 12 (indikator halus koneksi Bluetooth)
     {
@@ -1479,9 +1658,13 @@ void runLockscreen(const uint16_t* revealBuf) {
                     bakeHorizonBgFast(bgBuf, horizonUMap, dispHourF);
                     needDraw = true;
                 }
-                // Animasi bintang malam blink-blink halus (~25 FPS hanya saat malam / senja)
-                if (evalNightStarVis(dispHourF) > 0.01f && (nowMs - lastDrawMs >= 40)) {
-                    needDraw = true;
+                // Animasi bintang malam blink-blink (~25 FPS) & bintang jatuh (~45 FPS mulus saat meluncur!)
+                if (evalNightStarVis(dispHourF) > 0.01f) {
+                    float curSec = (float)(nowMs - startMs) * 0.001f;
+                    uint32_t frameGap = isShootingStarActive(curSec) ? 22UL : 40UL;
+                    if (nowMs - lastDrawMs >= frameGap) {
+                        needDraw = true;
+                    }
                 }
             }
             if (t.tm_sec != lastSec) {
