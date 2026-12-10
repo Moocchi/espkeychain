@@ -32,6 +32,7 @@
 #define CHR_LYRIC_PREV    "12345678-1234-1234-1234-1234567890b1"
 #define CHR_LYRIC_ACTIVE  "12345678-1234-1234-1234-1234567890b2"
 #define CHR_LYRIC_NEXT    "12345678-1234-1234-1234-1234567890b3"
+#define CHR_LYRIC_WORDS   "12345678-1234-1234-1234-1234567890b6"
 #define CHR_ART_CMD       "12345678-1234-1234-1234-1234567890b4"
 #define CHR_ART_DATA      "12345678-1234-1234-1234-1234567890b5"
 #define CHR_DEV_NAME      "12345678-1234-1234-1234-1234567890c1"
@@ -124,9 +125,14 @@ static float    animPosition  = 0;
 
 enum ControlCmd { CTRL_PREV, CTRL_PAUSE, CTRL_NEXT };
 
+#define LYRIC_WORDS_MAX 384
+static portMUX_TYPE lyricMux = portMUX_INITIALIZER_UNLOCKED;
 static char lyricActPrev[TXT_MAX] = "";
 static char lyricActive[TXT_MAX] = "";
 static char lyricNext[TXT_MAX]   = "";
+static char lyricWordsBuf[LYRIC_WORDS_MAX] = "";
+static volatile uint32_t lyricWordsRecvMs  = 0;
+static volatile uint32_t lyricWordsVersion = 0;
 
 // Buang byte UTF-8 yang terpotong di akhir string (akibat batas buffer BLE).
 static void fixUtf8Tail(char* s) {
@@ -160,8 +166,8 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     bleDisconnectMs = 0;
     bleConnHandle = desc->conn_handle;
     Serial.println("BLE Connected (Low Power)");
-    // Low-power connection interval: 40-80ms, latency 4, supervision timeout 6000ms
-    pServer->updateConnParams(desc->conn_handle, 32, 64, 4, 600);
+    // Low-latency connection interval: 15-30ms, latency 0 (responsif untuk lirik word-by-word & kontrol)
+    pServer->updateConnParams(desc->conn_handle, 12, 24, 0, 400);
   }
   void onDisconnect(NimBLEServer* pServer) override {
     bleConnected = false;
@@ -232,9 +238,13 @@ class LyricPrevCallback : public NimBLECharacteristicCallbacks {
 class LyricActiveCallback : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* pChr) override {
     std::string val = pChr->getValue();
-    strncpy(lyricActive, val.c_str(), sizeof(lyricActive) - 1);
-    lyricActive[sizeof(lyricActive) - 1] = '\0';
-    fixUtf8Tail(lyricActive);
+    char tmp[TXT_MAX];
+    strncpy(tmp, val.c_str(), sizeof(tmp) - 1);
+    tmp[sizeof(tmp) - 1] = '\0';
+    fixUtf8Tail(tmp);
+    portENTER_CRITICAL(&lyricMux);
+    strcpy(lyricActive, tmp);
+    portEXIT_CRITICAL(&lyricMux);
   }
 };
 
@@ -244,6 +254,19 @@ class LyricNextCallback : public NimBLECharacteristicCallbacks {
     strncpy(lyricNext, val.c_str(), sizeof(lyricNext) - 1);
     lyricNext[sizeof(lyricNext) - 1] = '\0';
     fixUtf8Tail(lyricNext);
+  }
+};
+
+class LyricWordsCallback : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* pChr) override {
+    std::string val = pChr->getValue();
+    uint32_t now = millis();
+    portENTER_CRITICAL(&lyricMux);
+    strncpy(lyricWordsBuf, val.c_str(), sizeof(lyricWordsBuf) - 1);
+    lyricWordsBuf[sizeof(lyricWordsBuf) - 1] = '\0';
+    lyricWordsRecvMs = now;
+    lyricWordsVersion++;
+    portEXIT_CRITICAL(&lyricMux);
   }
 };
 
@@ -592,6 +615,8 @@ void SpotifyRemoteClass::begin() {
   chrLyricA->setCallbacks(new LyricActiveCallback());
   auto chrLyricN = pSvc->createCharacteristic(CHR_LYRIC_NEXT, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   chrLyricN->setCallbacks(new LyricNextCallback());
+  auto chrLyricW = pSvc->createCharacteristic(CHR_LYRIC_WORDS, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  chrLyricW->setCallbacks(new LyricWordsCallback());
   
   auto chrDevName = pSvc->createCharacteristic(CHR_DEV_NAME, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   chrDevName->setCallbacks(new DevNameCallback());
@@ -748,17 +773,36 @@ char  cachedArtistSrc[TXT_MAX] = "";
 bool  cachedConn = false;
 char  artistDisp[TXT_MAX + 8] = "";
 
+static constexpr int UI1_MAX_WORD_SPANS = 36;
+struct Ui1WordSpan {
+  uint8_t  lineIdx;
+  int16_t  x0, x1;
+  uint32_t startMs;
+  uint32_t durMs;
+};
+
 struct LyricLayout {
   char lines[3][TXT_MAX];
   float base[3];
+  float lineW[3];
+  uint16_t lineByteStart[3];
+  uint16_t lineByteEnd[3];
   uint8_t n;
   bool dim;
+  bool hasWordSync;
+  uint8_t wordCount;
+  Ui1WordSpan words[UI1_MAX_WORD_SPANS];
+  uint32_t totalDurMs;
   const wg::Font* font;
 };
 char lyricSrc[TXT_MAX] = "";
+char lyricClean[TXT_MAX] = "";
+uint32_t seenLyricWordsVer = 0;
+float wordClockMs = 0.0f;
+unsigned long wordClockLastTickMs = 0;
 LyricLayout lyrCur = {}, lyrOld = {};
 unsigned long lyricAnimStart = 0;
-const uint32_t LYRIC_ANIM_MS = 420;
+const uint32_t LYRIC_ANIM_MS = 440;
 
 unsigned long lastFrame = 0;
 bool     forceRedraw = true;
@@ -1063,25 +1107,64 @@ bool nextToken(const char*& p, char* out, int outSize, bool& spaceBefore) {
   return true;
 }
 
+void sanitizeUi1Lyric(const char* src, char* dst, int dstSz) {
+  int out = 0;
+  bool prevSpace = true;
+  while (*src && out < dstSz - 1) {
+    char c = *src++;
+    if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+      if (!prevSpace) {
+        dst[out++] = ' ';
+        prevSpace = true;
+      }
+    } else {
+      dst[out++] = c;
+      prevSpace = false;
+    }
+  }
+  while (out > 0 && dst[out - 1] == ' ') out--;
+  dst[out] = 0;
+}
+
+uint16_t ui1LyricHash16(const char* s) {
+  uint32_t h = 0x811C9DC5u;
+  while (*s) {
+    h ^= (uint8_t)*s++;
+    h *= 0x01000193u;
+  }
+  return (uint16_t)((h >> 16) ^ (h & 0xFFFFu));
+}
+
 bool tryLayout(const char* txt, int nMax, const float* bases, LyricLayout& L, bool force) {
   const wg::Font& f = FONT_LYRIC;
   const float descent = 3.0f;
   L.n = 0; L.font = &FONT_LYRIC; L.dim = false;
+  L.hasWordSync = false; L.wordCount = 0; L.totalDurMs = 0;
   char line[TXT_MAX] = "";
   char tok[TXT_MAX];
   char cand[TXT_MAX * 2];
   int li = 0;
   bool sp;
   const char* p = txt;
-  while (nextToken(p, tok, sizeof(tok), sp)) {
+  int lineByteStart = 0, lineByteEnd = 0;
+  while (true) {
+    const char* q = p;
+    while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+    int tokStart = (int)(q - txt);
+    if (!nextToken(p, tok, sizeof(tok), sp)) break;
+    int tokEnd = (int)(p - txt);
     snprintf(cand, sizeof(cand), "%s%s%s", line, (line[0] && sp) ? " " : "", tok);
     float maxW = chordW(bases[li] + descent, 104.0f) - 8.0f;
     if (line[0] == 0 || wg::textWidth(f, cand) <= maxW) {
+      if (line[0] == 0) lineByteStart = tokStart;
+      lineByteEnd = tokEnd;
       int n = wg::utf8Clip(cand, TXT_MAX - 1);
       memcpy(line, cand, n); line[n] = 0;
     } else {
       strcpy(L.lines[li], line);
       L.base[li] = bases[li];
+      L.lineByteStart[li] = (uint16_t)lineByteStart;
+      L.lineByteEnd[li] = (uint16_t)lineByteEnd;
       li++;
       if (li >= nMax) {
         if (!force) return false;
@@ -1097,53 +1180,233 @@ bool tryLayout(const char* txt, int nMax, const float* bases, LyricLayout& L, bo
         int n = wg::utf8Clip(tmp, TXT_MAX - 1);
         memcpy(last, tmp, n); last[n] = 0;
         L.n = nMax;
+        for (int k = 0; k < L.n; k++) L.lineW[k] = wg::textWidth(*L.font, L.lines[k]);
         return true;
       }
       strcpy(line, tok);
+      lineByteStart = tokStart;
+      lineByteEnd = tokEnd;
     }
   }
   if (line[0]) {
     strcpy(L.lines[li], line);
     L.base[li] = bases[li];
+    L.lineByteStart[li] = (uint16_t)lineByteStart;
+    L.lineByteEnd[li] = (uint16_t)lineByteEnd;
     li++;
   }
   L.n = li;
+  for (int k = 0; k < L.n; k++) L.lineW[k] = wg::textWidth(*L.font, L.lines[k]);
   return true;
+}
+
+bool ui1IsLatinWordByte(uint8_t b) {
+  return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+         (b >= '0' && b <= '9') || b == '\'' || b == '-';
+}
+
+// Return: 1 = cocok & terpasang, 0 = payload kosong (clear), -1 = hash tidak cocok (paket baris lain)
+int applyUi1WordTimings(const char* cleanTxt, const char* payload, LyricLayout& L, int32_t& outElapsedMs) {
+  if (!payload || payload[0] == 0) {
+    L.hasWordSync = false;
+    L.wordCount = 0;
+    L.totalDurMs = 0;
+    return 0;
+  }
+  if (L.dim || L.n == 0 || !cleanTxt || cleanTxt[0] == 0) return -1;
+  if (strcmp(visibleText(cleanTxt), cleanTxt) != 0) return -1;
+
+  unsigned int ver = 0, hashHex = 0;
+  long elapsed = 0;
+  int consumed = 0;
+  if (sscanf(payload, "%u|%x|%ld|%n", &ver, &hashHex, &elapsed, &consumed) < 3 || ver != 1 || consumed <= 0) {
+    return -1;
+  }
+  if ((uint16_t)hashHex != ui1LyricHash16(cleanTxt)) return -1;
+
+  L.wordCount = 0;
+  L.totalDurMs = 0;
+  const char* p = payload + consumed;
+  char pref[TXT_MAX], tok[TXT_MAX];
+  int prevCe = -1;
+  int prevLine = -1;
+
+  while (*p && L.wordCount < UI1_MAX_WORD_SPANS) {
+    unsigned int sb = 0, eb = 0;
+    unsigned long relStart = 0, dur = 0;
+    int n = 0;
+    if (sscanf(p, "%u,%u,%lu,%lu%n", &sb, &eb, &relStart, &dur, &n) < 4 || n <= 0) break;
+    p += n;
+    if (*p == ';') p++;
+    if (eb <= sb) continue;
+    if (dur < 40) dur = 40;
+
+    for (int li = 0; li < L.n && L.wordCount < UI1_MAX_WORD_SPANS; li++) {
+      int cs = max((int)sb, (int)L.lineByteStart[li]);
+      int ce = min((int)eb, (int)L.lineByteEnd[li]);
+      if (ce <= cs) continue;
+      int lineLen = (int)strlen(L.lines[li]);
+      int locS = max(0, min(cs - (int)L.lineByteStart[li], lineLen));
+      int locE = max(0, min(ce - (int)L.lineByteStart[li], lineLen));
+      if (locE <= locS) continue;
+
+      memcpy(pref, L.lines[li], locE);
+      pref[locE] = 0;
+      int tokLen = locE - locS;
+      memcpy(tok, L.lines[li] + locS, tokLen);
+      tok[tokLen] = 0;
+
+      float lineX = SCR_C - L.lineW[li] * 0.5f;
+      float x1f = lineX + wg::textWidth(*L.font, pref);
+      float x0f = (locS == 0) ? lineX : (x1f - wg::textWidth(*L.font, tok));
+
+      bool mergePrev = (L.wordCount > 0 && prevLine == li && cs == prevCe && cs > 0 &&
+                        ui1IsLatinWordByte((uint8_t)cleanTxt[cs - 1]) &&
+                        ui1IsLatinWordByte((uint8_t)cleanTxt[cs]));
+      if (mergePrev) {
+        Ui1WordSpan& prev = L.words[L.wordCount - 1];
+        int16_t nx1 = (int16_t)ceilf(x1f);
+        if (nx1 > prev.x1) prev.x1 = nx1;
+        uint32_t newEnd = (uint32_t)relStart + (uint32_t)dur;
+        if (newEnd > prev.startMs + prev.durMs) prev.durMs = newEnd - prev.startMs;
+        uint32_t animEnd = max(prev.startMs + prev.durMs, prev.startMs + 480u);
+        if (animEnd > L.totalDurMs) L.totalDurMs = animEnd;
+        prevCe = ce;
+        continue;
+      }
+
+      if (L.wordCount > 0 && L.words[L.wordCount - 1].lineIdx == li) {
+        if (x0f < (float)L.words[L.wordCount - 1].x1) x0f = (float)L.words[L.wordCount - 1].x1;
+      }
+      if (x1f < x0f + 1.0f) x1f = x0f + 1.0f;
+
+      Ui1WordSpan& ws = L.words[L.wordCount++];
+      ws.lineIdx = (uint8_t)li;
+      ws.x0      = (int16_t)floorf(x0f);
+      ws.x1      = (int16_t)ceilf(x1f);
+      ws.startMs = (uint32_t)relStart;
+      ws.durMs   = (uint32_t)dur;
+      uint32_t animEnd = max(ws.startMs + ws.durMs, ws.startMs + 480u);
+      if (animEnd > L.totalDurMs) L.totalDurMs = animEnd;
+      prevCe = ce;
+      prevLine = li;
+    }
+  }
+
+  L.hasWordSync = (L.wordCount > 0);
+  outElapsedMs = (int32_t)elapsed;
+  return L.hasWordSync ? 1 : 0;
 }
 
 void layoutLyric(const char* txt, LyricLayout& L) {
   L.n = 0;
   L.dim = false;
+  L.hasWordSync = false;
+  L.wordCount = 0;
+  L.totalDurMs = 0;
   L.font = &FONT_LYRIC;
+  sanitizeUi1Lyric(txt ? txt : "", lyricClean, sizeof(lyricClean));
   // Kosong = lagu baru / belum ada lirik -> jangan tampilkan apa pun (bukan "tidak tersedia").
-  if (txt[0] == 0) return;
+  if (lyricClean[0] == 0) return;
   const char* note = nullptr;
-  if (strcmp(txt, "...") == 0) note = "...";  // app sedang mencari lirik
-  else if (strcmp(txt, "Lyric Not Found") == 0 || strcmp(txt, "No lyrics") == 0) note = "Lirik tidak tersedia";
-  else if (strncmp(txt, "No Internet", 11) == 0) note = "Tidak ada internet";
+  if (strcmp(lyricClean, "...") == 0) note = "...";  // app sedang mencari lirik
+  else if (strcmp(lyricClean, "Lyric Not Found") == 0 || strcmp(lyricClean, "No lyrics") == 0) note = "Lirik tidak tersedia";
+  else if (strncmp(lyricClean, "No Internet", 11) == 0) note = "Tidak ada internet";
   if (note) {
     L.n = 1; L.dim = true; L.font = &FONT_NOTE;
     strcpy(L.lines[0], note);
     L.base[0] = TIME_BASE - 2;
+    L.lineW[0] = wg::textWidth(*L.font, L.lines[0]);
     return;
   }
-  txt = visibleText(txt);
+  const char* show = visibleText(lyricClean);
   static const float b1[] = {TIME_BASE};
   static const float b2[] = {176.0f, 191.0f};
   static const float b3[] = {171.0f, 185.0f, 199.0f};
-  if (tryLayout(txt, 1, b1, L, false)) return;
-  if (tryLayout(txt, 2, b2, L, false)) return;
-  tryLayout(txt, 3, b3, L, true);
+  if (tryLayout(show, 1, b1, L, false)) return;
+  if (tryLayout(show, 2, b2, L, false)) return;
+  tryLayout(show, 3, b3, L, true);
 }
 
-void drawLyric(wg::Surface& s, const LyricLayout& L, float dy, float alpha) {
+void drawLyric(wg::Surface& s, const LyricLayout& L, float dy, float alpha, float elapsedMs) {
   if (L.n == 0 || alpha <= 0.01f) return;
   const int16_t y0 = max((int)LYRIC_CLIP_Y0, (int)s.oy), y1 = min((int)LYRIC_CLIP_Y1, s.oy + s.h);
   if (y1 <= y0) return;
-  wg::TextClip clip = {0, 240, y0, y1, 0};
-  uint8_t a = a8(alpha * (L.dim ? 175.0f : 255.0f));
+  if (!L.hasWordSync || L.wordCount == 0) {
+    wg::TextClip clip = {0, 240, y0, y1, 0};
+    uint8_t a = a8(alpha * (L.dim ? 175.0f : 255.0f));
+    for (int i = 0; i < L.n; i++) {
+      wg::textCentered(s, *L.font, L.lines[i], SCR_C, L.base[i] + roundf(dy), WHITE, a, &clip, a8(a * 0.45f));
+    }
+    return;
+  }
+
   for (int i = 0; i < L.n; i++) {
-    wg::textCentered(s, *L.font, L.lines[i], SCR_C, L.base[i] + roundf(dy), WHITE, a, &clip, a8(a * 0.45f));
+    float lineX = SCR_C - L.lineW[i] * 0.5f;
+    float baseY = L.base[i] + roundf(dy);
+
+    int firstK = -1, lastK = -1;
+    for (int k = 0; k < L.wordCount; k++) {
+      if (L.words[k].lineIdx == i) {
+        if (firstK < 0) firstK = k;
+        lastK = k;
+      }
+    }
+
+    if (firstK < 0) {
+      if (elapsedMs >= (float)L.totalDurMs) {
+        wg::TextClip clip = {0, 240, y0, y1, 0};
+        uint8_t a = a8(alpha * 255.0f);
+        wg::text(s, *L.font, L.lines[i], lineX, baseY, WHITE, a, &clip, a8(a * 0.45f));
+      }
+      continue;
+    }
+
+    int16_t ly0 = (int16_t)max((int)y0, (int)floorf(baseY - 15.0f));
+    int16_t ly1 = (int16_t)min((int)y1, (int)ceilf(baseY + 5.5f));
+    if (ly1 <= ly0) continue;
+
+    int16_t settledX0 = 0, settledX1 = 0;
+    bool hasSettled = false;
+    auto flushSettled = [&]() {
+      if (!hasSettled || settledX1 <= settledX0) { hasSettled = false; return; }
+      wg::TextClip c = {settledX0, settledX1, ly0, ly1, 0};
+      uint8_t a = a8(alpha * 255.0f);
+      wg::text(s, *L.font, L.lines[i], lineX, baseY, WHITE, a, &c, a8(a * 0.45f));
+      hasSettled = false;
+    };
+
+    for (int k = firstK; k <= lastK; k++) {
+      const Ui1WordSpan& w = L.words[k];
+      float startRise = (float)w.startMs - 55.0f;
+      if (elapsedMs < startRise) {
+        flushSettled();
+        continue;
+      }
+
+      int16_t cx0 = (k == firstK) ? 0   : (int16_t)(((int)L.words[k - 1].x1 + (int)w.x0) / 2);
+      int16_t cx1 = (k == lastK)  ? 240 : (int16_t)(((int)w.x1 + (int)L.words[k + 1].x0) / 2);
+      cx0 = (int16_t)constrain((int)cx0, 0, 240);
+      cx1 = (int16_t)constrain((int)cx1, (int)cx0, 240);
+      if (cx1 <= cx0) continue;
+
+      float animDur = clampf((float)w.durMs * 1.15f, 320.0f, 440.0f);
+      float p = clampf((elapsedMs - startRise) / animDur, 0.0f, 1.0f);
+
+      if (p >= 1.0f) {
+        if (!hasSettled) { settledX0 = cx0; settledX1 = cx1; hasSettled = true; }
+        else { settledX1 = cx1; }
+      } else {
+        flushSettled();
+        float u = 1.0f - p;
+        float e = 1.0f - u * u * u;
+        float wDy = 10.0f * (1.0f - e);
+        uint8_t a = a8(alpha * smooth(clampf(p * 1.18f, 0.0f, 1.0f)) * 255.0f);
+        wg::TextClip c = {cx0, cx1, ly0, ly1, 0};
+        wg::text(s, *L.font, L.lines[i], lineX, baseY + wDy, WHITE, a, &c, a8(a * 0.45f));
+      }
+    }
+    flushSettled();
   }
 }
 
@@ -1306,13 +1569,17 @@ void renderDynamic(float progress) {
   dynModeAmt = modeAmt;
 }
 
-// Status overlay lirik (berubah selama animasi ganti baris / ganti mode).
+// Status overlay lirik (berubah selama animasi ganti baris / ganti mode / sweep kata).
 uint32_t lyricOverlaySig(unsigned long now) {
   if (modeAmt <= 0.01f) return 0;
   float t = clampf((now - lyricAnimStart) / (float)LYRIC_ANIM_MS, 0, 1);
   uint32_t h = fnvU(2166136261u, lyrSerial);
   h = fnvU(h, (uint32_t)(t * 1000.0f));
   h = fnvU(h, (uint32_t)(modeAmt * 1000.0f));
+  if (lyrCur.hasWordSync) {
+    uint32_t shiftedMs = (uint32_t)clampf(wordClockMs + 100.0f, 0.0f, (float)lyrCur.totalDurMs + 220.0f);
+    h = fnvU(h, shiftedMs / 16u);
+  }
   return h;
 }
 
@@ -1320,9 +1587,20 @@ uint32_t lyricOverlaySig(unsigned long now) {
 void drawLyricOverlay(wg::Surface& s, unsigned long now, float u) {
   if (modeAmt <= 0.01f || u <= 0.001f) return;
   float t = clampf((now - lyricAnimStart) / (float)LYRIC_ANIM_MS, 0, 1);
-  float e = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
-  if (t < 1.0f) drawLyric(s, lyrOld, -12.0f * e, modeAmt * u * (1.0f - e));
-  drawLyric(s, lyrCur, 12.0f * (1.0f - e), modeAmt * u * e);
+  float lu = 1.0f - t;
+  float e = 1.0f - lu * lu * lu * lu;
+  float fade = smooth(t);
+  if (t < 1.0f) {
+    float oldFade = lyrCur.hasWordSync ? smooth(clampf(t * 1.65f, 0.0f, 1.0f)) : fade;
+    if (oldFade < 0.995f) {
+      drawLyric(s, lyrOld, -12.0f * e, modeAmt * u * (1.0f - oldFade), (float)lyrOld.totalDurMs + 1000.0f);
+    }
+  }
+  if (lyrCur.hasWordSync) {
+    drawLyric(s, lyrCur, 0.0f, modeAmt * u, wordClockMs);
+  } else {
+    drawLyric(s, lyrCur, 12.0f * (1.0f - e), modeAmt * u * fade, wordClockMs);
+  }
 }
 
 // Baris yang berubah saat hanya layer dinamis yang berganti (detik berjalan).
@@ -1506,6 +1784,10 @@ void SpotifyRemoteClass::enterScreen() {
   cachedTitle[0] = 0;
   cachedArtistSrc[0] = 0;
   lyricSrc[0] = 0;
+  lyricClean[0] = 0;
+  seenLyricWordsVer = 0;
+  wordClockMs = 0.0f;
+  wordClockLastTickMs = now;
   mTitle.start = mArtist.start = now;
   mTitle.lastQ = mArtist.lastQ = -1;
   lyricAnimStart = 0;
@@ -1610,10 +1892,16 @@ bool SpotifyRemoteClass::update(int btnAction, GFXcanvas16* canvas) {
   }
 
   // ─── Snapshot data dari BLE ───
-  char title[TXT_MAX], artist[TXT_MAX], lyric[TXT_MAX];
+  char title[TXT_MAX], artist[TXT_MAX], lyric[TXT_MAX], wordsCopy[LYRIC_WORDS_MAX];
+  uint32_t wordsRecv = 0, wordsVer = 0;
   strncpy(title, songTitle, TXT_MAX - 1); title[TXT_MAX - 1] = 0;
   strncpy(artist, songArtist, TXT_MAX - 1); artist[TXT_MAX - 1] = 0;
+  portENTER_CRITICAL(&lyricMux);
   strncpy(lyric, lyricActive, TXT_MAX - 1); lyric[TXT_MAX - 1] = 0;
+  strncpy(wordsCopy, lyricWordsBuf, LYRIC_WORDS_MAX - 1); wordsCopy[LYRIC_WORDS_MAX - 1] = 0;
+  wordsRecv = lyricWordsRecvMs;
+  wordsVer  = lyricWordsVersion;
+  portEXIT_CRITICAL(&lyricMux);
 
   // Lagu berganti -> munculkan UI (fade-in), lalu memudar lagi 10 dtk kemudian.
   static char wakeTitle[TXT_MAX] = "";
@@ -1631,12 +1919,40 @@ bool SpotifyRemoteClass::update(int btnAction, GFXcanvas16* canvas) {
   }
 
   refreshTextCache(title, artist, now);
+  if (wordClockLastTickMs != 0 && isPlaying && lyrCur.hasWordSync) {
+    unsigned long dw = now - wordClockLastTickMs;
+    if (dw > 100UL) dw = 100UL;
+    wordClockMs += (float)dw;
+  }
+  wordClockLastTickMs = now;
+
   if (strcmp(lyric, lyricSrc) != 0) {
     strcpy(lyricSrc, lyric);
     lyrOld = lyrCur;
     layoutLyric(lyricSrc, lyrCur);
+    int32_t el = 0;
+    if (applyUi1WordTimings(lyricClean, wordsCopy, lyrCur, el) == 1) {
+      int32_t rawAge = (int32_t)(now - wordsRecv);
+      uint32_t age = (isPlaying && rawAge > 0) ? min((uint32_t)rawAge, 2000u) : 0u;
+      wordClockMs = (float)el + (float)age;
+      seenLyricWordsVer = wordsVer;
+    } else {
+      wordClockMs = 0.0f;
+    }
     lyricAnimStart = now;
     lyrSerial++;
+  } else if (wordsVer != seenLyricWordsVer) {
+    seenLyricWordsVer = wordsVer;
+    int32_t el = 0;
+    int rc = applyUi1WordTimings(lyricClean, wordsCopy, lyrCur, el);
+    if (rc == 1) {
+      int32_t rawAge = (int32_t)(now - wordsRecv);
+      uint32_t age = (isPlaying && rawAge > 0) ? min((uint32_t)rawAge, 2000u) : 0u;
+      wordClockMs = (float)el + (float)age;
+      lyrSerial++;
+    } else if (rc == 0) {
+      lyrSerial++;
+    }
   }
 
   if (receivingMedia) {
@@ -1899,8 +2215,14 @@ void SpotifyRemoteClass::getTrackSnapshot(TrackSnapshot& out) {
   out.artist[sizeof(out.artist) - 1] = 0;
   strncpy(out.lyricPrev, lyricActPrev, sizeof(out.lyricPrev) - 1);
   out.lyricPrev[sizeof(out.lyricPrev) - 1] = 0;
+  portENTER_CRITICAL(&lyricMux);
   strncpy(out.lyricActive, lyricActive, sizeof(out.lyricActive) - 1);
   out.lyricActive[sizeof(out.lyricActive) - 1] = 0;
+  strncpy(out.lyricWords, lyricWordsBuf, sizeof(out.lyricWords) - 1);
+  out.lyricWords[sizeof(out.lyricWords) - 1] = 0;
+  out.lyricWordsRecvMs  = lyricWordsRecvMs;
+  out.lyricWordsVersion = lyricWordsVersion;
+  portEXIT_CRITICAL(&lyricMux);
   strncpy(out.lyricNext, lyricNext, sizeof(out.lyricNext) - 1);
   out.lyricNext[sizeof(out.lyricNext) - 1] = 0;
   out.durationSec     = songDuration;

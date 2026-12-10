@@ -92,7 +92,7 @@ bool performRealFormat() {
     }
     Serial.printf("[SD] Format result: %d\n", res);
     delay(200);
-    SD.begin(SD_CS, SPI, 25000000, "/sd", 10);
+    SD.begin(SD_CS, SPI, 16000000, "/sd", 10);
     return res;
 }
 
@@ -169,7 +169,7 @@ void setup() {
     bool sdMounted = false;
     for (int attempt = 1; attempt <= 3; attempt++) {
         Serial.printf("[SD] Mount attempt %d/3...\n", attempt);
-        if (SD.begin(SD_CS, SPI, 25000000, "/sd", 10)) {
+        if (SD.begin(SD_CS, SPI, 16000000, "/sd", 10)) {
             sdMounted = true;
             break;
         }

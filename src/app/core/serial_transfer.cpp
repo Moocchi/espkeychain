@@ -74,6 +74,7 @@ static void handlePut(const String& path, size_t size) {
     uint32_t crc = 0;
     int lastPct = -1;
     bool ok = true;
+    const char* errReason = "timeout";
     while (got < size) {
         size_t want = min(BLOCK, size - got);
         size_t have = 0;
@@ -81,11 +82,11 @@ static void handlePut(const String& path, size_t size) {
         while (have < want) {
             int n = Serial.read(buf + have, want - have);
             if (n > 0) { have += n; t0 = millis(); }
-            else if (millis() - t0 > TIMEOUT_MS) { ok = false; break; }
+            else if (millis() - t0 > TIMEOUT_MS) { ok = false; errReason = "timeout"; break; }
             else yield();
         }
         if (!ok) break;
-        if (f.write(buf, want) != want) { ok = false; break; }
+        if (f.write(buf, want) != want) { ok = false; errReason = "write"; break; }
         crc = crcUpdate(crc, buf, want);
         got += want;
         Serial.println("#K");
@@ -96,7 +97,7 @@ static void handlePut(const String& path, size_t size) {
     free(buf);
     if (!ok) {
         SD.remove(path);
-        Serial.println("#ERR timeout/write");
+        Serial.printf("#ERR %s\n", errReason);
         showStatus("TRANSFER GAGAL", path, -1);
         return;
     }

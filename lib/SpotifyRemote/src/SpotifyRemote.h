@@ -61,6 +61,9 @@ public:
         char     lyricPrev[128];
         char     lyricActive[128];
         char     lyricNext[128];
+        char     lyricWords[384];
+        uint32_t lyricWordsRecvMs;
+        uint32_t lyricWordsVersion;
         uint32_t durationSec;
         uint32_t positionSec;
         uint32_t lastPosUpdateMs;

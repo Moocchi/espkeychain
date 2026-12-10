@@ -1042,15 +1042,39 @@ static void drawMarqueeLine(wg::Surface& s, const MarqueeState& m, float baselin
     wg::textSubpixel(s, *m.font, m.text, x + loopW, baselineY, color, alpha, &clip, shadowA);
 }
 
-// ─── Engine Tata Letak Lirik Rapi & Seimbang (1–3 Baris, Support Latin + CJK) ───
+// ─── Engine Tata Letak Lirik Rapi & Seimbang (1–3 Baris, Support Latin + CJK + Word Sync) ───
+static constexpr int MAX_WORD_SPANS = 36;
+struct WordSpan {
+    uint8_t  lineIdx;
+    int16_t  x0;       // pixel x awal span pada layar
+    int16_t  x1;       // pixel x akhir span pada layar
+    uint32_t startMs;  // ms relatif dari awal baris
+    uint32_t durMs;    // durasi kata/suku kata dalam ms
+};
+
 struct NeatLyrics {
     char lines[3][128];
     float baseY[3];
     float lineW[3]; // lebar precomputed agar NOL textWidth()/SD read di dalam loop 60 FPS!
+    uint16_t lineByteStart[3];
+    uint16_t lineByteEnd[3];
     uint8_t count;
     bool dimmed;
+    bool hasWordSync;
+    uint8_t wordCount;
+    WordSpan words[MAX_WORD_SPANS];
+    uint32_t totalDurMs;
     const wg::Font* font;
 };
+
+static uint16_t lyricHash16(const char* s) {
+    uint32_t h = 0x811C9DC5u;
+    while (*s) {
+        h ^= (uint8_t)*s++;
+        h *= 0x01000193u;
+    }
+    return (uint16_t)((h >> 16) ^ (h & 0xFFFFu));
+}
 
 static bool isCjkBreakable(uint32_t cp) {
     return (cp >= 0x2E80 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFF00 && cp <= 0xFFEF);
@@ -1117,6 +1141,9 @@ static bool wrapLines(const char* txt, const wg::Font& font, float maxW,
     out.count = 0;
     out.font = &font;
     out.dimmed = false;
+    out.hasWordSync = false;
+    out.wordCount = 0;
+    out.totalDurMs = 0;
 
     char line[128] = "";
     char tok[128];
@@ -1124,16 +1151,28 @@ static bool wrapLines(const char* txt, const wg::Font& font, float maxW,
     int li = 0;
     bool sp = false;
     const char* p = txt;
+    int lineByteStart = 0;
+    int lineByteEnd = 0;
 
-    while (nextToken(p, tok, sizeof(tok), sp)) {
+    while (true) {
+        const char* q = p;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        int tokStart = (int)(q - txt);
+        if (!nextToken(p, tok, sizeof(tok), sp)) break;
+        int tokEnd = (int)(p - txt);
+
         snprintf(cand, sizeof(cand), "%s%s%s", line, (line[0] && sp) ? " " : "", tok);
         if (line[0] == 0 || wg::textWidth(font, cand) <= maxW) {
+            if (line[0] == 0) lineByteStart = tokStart;
+            lineByteEnd = tokEnd;
             int n = wg::utf8Clip(cand, 127);
             memcpy(line, cand, n);
             line[n] = 0;
         } else {
             strcpy(out.lines[li], line);
             out.baseY[li] = bases[li];
+            out.lineByteStart[li] = (uint16_t)lineByteStart;
+            out.lineByteEnd[li] = (uint16_t)lineByteEnd;
             li++;
             if (li >= maxLines) {
                 if (!forceEllipsis) return false;
@@ -1151,11 +1190,15 @@ static bool wrapLines(const char* txt, const wg::Font& font, float maxW,
                 return true;
             }
             strcpy(line, tok);
+            lineByteStart = tokStart;
+            lineByteEnd = tokEnd;
         }
     }
     if (line[0]) {
         strcpy(out.lines[li], line);
         out.baseY[li] = bases[li];
+        out.lineByteStart[li] = (uint16_t)lineByteStart;
+        out.lineByteEnd[li] = (uint16_t)lineByteEnd;
         li++;
     }
     out.count = li;
@@ -1226,9 +1269,16 @@ static bool tryBalanced2Lines(const char* txt, const wg::Font& font, float maxW,
     out.lines[1][n2] = 0;
     out.baseY[0] = bases[0];
     out.baseY[1] = bases[1];
+    out.lineByteStart[0] = 0;
+    out.lineByteEnd[0]   = (uint16_t)n1;
+    out.lineByteStart[1] = (uint16_t)(s2 - txt);
+    out.lineByteEnd[1]   = (uint16_t)((s2 - txt) + n2);
     out.count = 2;
     out.font = &font;
     out.dimmed = false;
+    out.hasWordSync = false;
+    out.wordCount = 0;
+    out.totalDurMs = 0;
     return true;
 }
 
@@ -1238,19 +1288,122 @@ static void cacheLyricWidths(NeatLyrics& L) {
     }
 }
 
-static void buildNeatLyrics(const char* raw, NeatLyrics& out) {
+static bool isLatinWordByte(uint8_t b) {
+    return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+           (b >= '0' && b <= '9') || b == '\'' || b == '-';
+}
+
+// Pasang timing kata-per-kata ke NeatLyrics yang sudah di-layout.
+// Return: 1 = hash cocok & word-sync aktif, 0 = payload kosong (clear), -1 = hash beda (paket baris lain)
+static int applyWordTimings(const char* cleanTxt, const char* payload, NeatLyrics& L, int32_t& outElapsedMs) {
+    if (!payload || payload[0] == 0) {
+        L.hasWordSync = false;
+        L.wordCount = 0;
+        L.totalDurMs = 0;
+        return 0;
+    }
+    if (L.dimmed || L.count == 0 || !cleanTxt || cleanTxt[0] == 0) return -1;
+    if (strcmp(safeText(cleanTxt), cleanTxt) != 0) return -1;
+
+    unsigned int ver = 0, hashHex = 0;
+    long elapsed = 0;
+    int consumed = 0;
+    if (sscanf(payload, "%u|%x|%ld|%n", &ver, &hashHex, &elapsed, &consumed) < 3 || ver != 1 || consumed <= 0) {
+        return -1;
+    }
+    if ((uint16_t)hashHex != lyricHash16(cleanTxt)) return -1;
+
+    L.wordCount = 0;
+    L.totalDurMs = 0;
+    const char* p = payload + consumed;
+    char pref[128], tok[128];
+    int prevCe = -1;
+    int prevLine = -1;
+
+    while (*p && L.wordCount < MAX_WORD_SPANS) {
+        unsigned int sb = 0, eb = 0;
+        unsigned long relStart = 0, dur = 0;
+        int n = 0;
+        if (sscanf(p, "%u,%u,%lu,%lu%n", &sb, &eb, &relStart, &dur, &n) < 4 || n <= 0) break;
+        p += n;
+        if (*p == ';') p++;
+        if (eb <= sb) continue;
+        if (dur < 40) dur = 40;
+
+        for (int li = 0; li < L.count && L.wordCount < MAX_WORD_SPANS; li++) {
+            int cs = max((int)sb, (int)L.lineByteStart[li]);
+            int ce = min((int)eb, (int)L.lineByteEnd[li]);
+            if (ce <= cs) continue;
+            int lineLen = (int)strlen(L.lines[li]);
+            int locS = max(0, min(cs - (int)L.lineByteStart[li], lineLen));
+            int locE = max(0, min(ce - (int)L.lineByteStart[li], lineLen));
+            if (locE <= locS) continue;
+
+            memcpy(pref, L.lines[li], locE);
+            pref[locE] = 0;
+            int tokLen = locE - locS;
+            memcpy(tok, L.lines[li] + locS, tokLen);
+            tok[tokLen] = 0;
+
+            float lineX = CX - L.lineW[li] * 0.5f;
+            float x1f = lineX + wg::textWidth(*L.font, pref);
+            float x0f = (locS == 0) ? lineX : (x1f - wg::textWidth(*L.font, tok));
+
+            // Gabungkan sub-suku kata Latin yang menempel tanpa spasi (mis. "e" + "nough" -> "enough")
+            // agar tiap kata naik utuh dari bawah ke atas secara rapi!
+            bool mergePrev = (L.wordCount > 0 && prevLine == li && cs == prevCe && cs > 0 &&
+                              isLatinWordByte((uint8_t)cleanTxt[cs - 1]) &&
+                              isLatinWordByte((uint8_t)cleanTxt[cs]));
+            if (mergePrev) {
+                WordSpan& prev = L.words[L.wordCount - 1];
+                int16_t nx1 = (int16_t)ceilf(x1f);
+                if (nx1 > prev.x1) prev.x1 = nx1;
+                uint32_t newEnd = (uint32_t)relStart + (uint32_t)dur;
+                if (newEnd > prev.startMs + prev.durMs) prev.durMs = newEnd - prev.startMs;
+                uint32_t animEnd = max(prev.startMs + prev.durMs, prev.startMs + 480u);
+                if (animEnd > L.totalDurMs) L.totalDurMs = animEnd;
+                prevCe = ce;
+                continue;
+            }
+
+            if (L.wordCount > 0 && L.words[L.wordCount - 1].lineIdx == li) {
+                if (x0f < (float)L.words[L.wordCount - 1].x1) x0f = (float)L.words[L.wordCount - 1].x1;
+            }
+            if (x1f < x0f + 1.0f) x1f = x0f + 1.0f;
+
+            WordSpan& ws = L.words[L.wordCount++];
+            ws.lineIdx = (uint8_t)li;
+            ws.x0      = (int16_t)floorf(x0f);
+            ws.x1      = (int16_t)ceilf(x1f);
+            ws.startMs = (uint32_t)relStart;
+            ws.durMs   = (uint32_t)dur;
+            uint32_t animEnd = max(ws.startMs + ws.durMs, ws.startMs + 480u);
+            if (animEnd > L.totalDurMs) L.totalDurMs = animEnd;
+            prevCe = ce;
+            prevLine = li;
+        }
+    }
+
+    L.hasWordSync = (L.wordCount > 0);
+    outElapsedMs = (int32_t)elapsed;
+    return L.hasWordSync ? 1 : 0;
+}
+
+static void buildNeatLyrics(const char* raw, char* outClean, int outCleanSz, NeatLyrics& out) {
     out.count = 0;
     out.dimmed = false;
+    out.hasWordSync = false;
+    out.wordCount = 0;
+    out.totalDurMs = 0;
     out.font = &FONT_LYRIC;
 
-    char clean[128];
-    sanitizeLyric(raw ? raw : "", clean, sizeof(clean));
+    sanitizeLyric(raw ? raw : "", outClean, outCleanSz);
 
     const char* status = nullptr;
-    if (clean[0] == 0) status = "Menunggu lirik...";
-    else if (strcmp(clean, "...") == 0) status = "Mencari lirik...";
-    else if (strcmp(clean, "Lyric Not Found") == 0 || strcmp(clean, "No lyrics") == 0) status = "Lirik tidak tersedia";
-    else if (strncmp(clean, "No Internet", 11) == 0) status = "Tidak ada internet";
+    if (outClean[0] == 0) status = "Menunggu lirik...";
+    else if (strcmp(outClean, "...") == 0) status = "Mencari lirik...";
+    else if (strcmp(outClean, "Lyric Not Found") == 0 || strcmp(outClean, "No lyrics") == 0) status = "Lirik tidak tersedia";
+    else if (strncmp(outClean, "No Internet", 11) == 0) status = "Tidak ada internet";
 
     if (status) {
         out.count = 1;
@@ -1259,11 +1412,13 @@ static void buildNeatLyrics(const char* raw, NeatLyrics& out) {
         strncpy(out.lines[0], status, 127);
         out.lines[0][127] = 0;
         out.baseY[0] = 132.5f;
+        out.lineByteStart[0] = 0;
+        out.lineByteEnd[0] = (uint16_t)strlen(out.lines[0]);
         cacheLyricWidths(out);
         return;
     }
 
-    const char* txt = safeText(clean);
+    const char* txt = safeText(outClean);
     const float maxW = TEXT_MAX_W;
 
     // Gunakan SATU ukuran font konsisten (FONT_LYRIC) agar ukuran tidak berubah-ubah & selalu center!
@@ -1274,6 +1429,8 @@ static void buildNeatLyrics(const char* raw, NeatLyrics& out) {
         strncpy(out.lines[0], txt, 127);
         out.lines[0][127] = 0;
         out.baseY[0] = 132.5f;
+        out.lineByteStart[0] = 0;
+        out.lineByteEnd[0] = (uint16_t)strlen(out.lines[0]);
         cacheLyricWidths(out);
         return;
     }
@@ -1291,13 +1448,99 @@ static void buildNeatLyrics(const char* raw, NeatLyrics& out) {
     cacheLyricWidths(out);
 }
 
-static void drawNeatLyrics(wg::Surface& s, const NeatLyrics& L, float dy, float alpha) {
+static void drawNeatLyrics(wg::Surface& s, const NeatLyrics& L, float dy, float alpha, float elapsedMs) {
     if (L.count == 0 || alpha <= 0.01f) return;
-    wg::TextClip clip = { TEXT_CLIP_X0 - 4, TEXT_CLIP_X1 + 4, LYRIC_CLIP_Y0, LYRIC_CLIP_Y1, 0 };
-    uint8_t a  = a8(alpha * (L.dimmed ? 185.0f : 255.0f));
-    uint8_t sh = a8((float)a * 0.45f);
+    if (!L.hasWordSync || L.wordCount == 0) {
+        wg::TextClip clip = { TEXT_CLIP_X0 - 4, TEXT_CLIP_X1 + 4, LYRIC_CLIP_Y0, LYRIC_CLIP_Y1, 0 };
+        uint8_t a  = a8(alpha * (L.dimmed ? 185.0f : 255.0f));
+        uint8_t sh = a8((float)a * 0.45f);
+        for (int i = 0; i < L.count; i++) {
+            wg::textSubpixel(s, *L.font, L.lines[i], CX - L.lineW[i] * 0.5f, L.baseY[i] + dy, COL_WHITE, a, &clip, sh);
+        }
+        return;
+    }
+
+    // Mode Word-by-Word Kinetic Pop-Up: setiap kata muncul naik halus dari bawah ke atas tepat sesuai vokal!
+    const int16_t xMin = TEXT_CLIP_X0 - 4;
+    const int16_t xMax = TEXT_CLIP_X1 + 4;
     for (int i = 0; i < L.count; i++) {
-        wg::textSubpixel(s, *L.font, L.lines[i], CX - L.lineW[i] * 0.5f, L.baseY[i] + dy, COL_WHITE, a, &clip, sh);
+        float lineX = CX - L.lineW[i] * 0.5f;
+        float baseY = L.baseY[i] + dy;
+
+        int firstK = -1, lastK = -1;
+        for (int k = 0; k < L.wordCount; k++) {
+            if (L.words[k].lineIdx == i) {
+                if (firstK < 0) firstK = k;
+                lastK = k;
+            }
+        }
+
+        if (firstK < 0) {
+            if (elapsedMs >= (float)L.totalDurMs) {
+                wg::TextClip clip = { xMin, xMax, LYRIC_CLIP_Y0, LYRIC_CLIP_Y1, 0 };
+                uint8_t a  = a8(alpha * 255.0f);
+                uint8_t sh = a8((float)a * 0.45f);
+                wg::textSubpixel(s, *L.font, L.lines[i], lineX, baseY, COL_WHITE, a, &clip, sh);
+            }
+            continue;
+        }
+
+        // Batas lantai vertikal per baris agar kata muncul lembut dari bawah tanpa menabrak baris lain
+        int16_t lineY0 = (int16_t)max((int)LYRIC_CLIP_Y0, (int)floorf(baseY - 15.0f));
+        int16_t lineY1 = (int16_t)min((int)LYRIC_CLIP_Y1, (int)ceilf(baseY + 5.5f));
+        if (lineY1 <= lineY0) continue;
+
+        // Gabungkan kata-kata yang sudah selesai naik (p >= 1.0) dalam 1 blit cepat!
+        int16_t settledX0 = 0, settledX1 = 0;
+        bool hasSettled = false;
+        auto flushSettled = [&]() {
+            if (!hasSettled || settledX1 <= settledX0) { hasSettled = false; return; }
+            wg::TextClip clip = { settledX0, settledX1, lineY0, lineY1, 0 };
+            uint8_t a  = a8(alpha * 255.0f);
+            uint8_t sh = a8((float)a * 0.45f);
+            wg::textSubpixel(s, *L.font, L.lines[i], lineX, baseY, COL_WHITE, a, &clip, sh);
+            hasSettled = false;
+        };
+
+        for (int k = firstK; k <= lastK; k++) {
+            const WordSpan& w = L.words[k];
+            // Mulai glide naik ~55ms lebih awal agar terasa lembut & tetap pas di ketukan vokal
+            float startRise = (float)w.startMs - 55.0f;
+            if (elapsedMs < startRise) {
+                flushSettled();
+                continue; // kata belum waktunya -> sembunyi penuh (tanpa bayangan redup!)
+            }
+
+            int16_t cx0 = (k == firstK) ? xMin : (int16_t)(((int)L.words[k - 1].x1 + (int)w.x0) / 2);
+            int16_t cx1 = (k == lastK)  ? xMax : (int16_t)(((int)w.x1 + (int)L.words[k + 1].x0) / 2);
+            cx0 = (int16_t)constrain((int)cx0, (int)xMin, (int)xMax);
+            cx1 = (int16_t)constrain((int)cx1, (int)cx0,  (int)xMax);
+            if (cx1 <= cx0) continue;
+
+            float animDur = clampf((float)w.durMs * 1.15f, 320.0f, 440.0f);
+            float p = clampf((elapsedMs - startRise) / animDur, 0.0f, 1.0f);
+
+            if (p >= 1.0f) {
+                if (!hasSettled) {
+                    settledX0 = cx0;
+                    settledX1 = cx1;
+                    hasSettled = true;
+                } else {
+                    settledX1 = cx1;
+                }
+            } else {
+                flushSettled();
+                float u = 1.0f - p;
+                float e = 1.0f - u * u * u; // ease-out cubic lembut
+                float wDy = 10.0f * (1.0f - e); // meluncur halus 10 px dari bawah ke baseline
+                float aCurve = smoothstep(clampf(p * 1.18f, 0.0f, 1.0f));
+                uint8_t a  = a8(alpha * aCurve * 255.0f);
+                uint8_t sh = a8((float)a * 0.45f);
+                wg::TextClip clip = { cx0, cx1, lineY0, lineY1, 0 };
+                wg::textSubpixel(s, *L.font, L.lines[i], lineX, baseY + wDy, COL_WHITE, a, &clip, sh);
+            }
+        }
+        flushSettled();
     }
 }
 
@@ -1309,6 +1552,9 @@ struct ProtoMusicState {
     char cachedTitle[128];
     char cachedArtist[128];
     char cachedLyric[128];
+    char cachedLyricClean[128];
+    uint32_t seenWordsVer;
+    float wordClockMs;
     MarqueeState mTitle;
     MarqueeState mArtist;
     NeatLyrics lyrCur;
@@ -1466,7 +1712,7 @@ void runProtoMusic() {
     bool cachedBleConn = false;
 
     uint32_t lyricAnimStartMs = 0;
-    constexpr uint32_t LYRIC_ANIM_MS = 360;
+    constexpr uint32_t LYRIC_ANIM_MS = 440;
 
     float wavePhase = 0.0f;
     float waveSpeed = 0.0f;
@@ -1580,13 +1826,38 @@ void runProtoMusic() {
             forceDraw = true;
         }
 
-        // Update cache Lirik dengan animasi slide-up
+        // Update cache Lirik dengan animasi slide-up + sinkronisasi word-by-word 60 FPS
+        if (st->snap.isPlaying && st->lyrCur.hasWordSync) {
+            st->wordClockMs += dt * 1000.0f;
+        }
         if (strcmp(st->snap.lyricActive, st->cachedLyric) != 0) {
             strncpy(st->cachedLyric, st->snap.lyricActive, sizeof(st->cachedLyric) - 1);
             st->cachedLyric[sizeof(st->cachedLyric) - 1] = 0;
             st->lyrOld = st->lyrCur;
-            buildNeatLyrics(st->cachedLyric, st->lyrCur);
+            buildNeatLyrics(st->cachedLyric, st->cachedLyricClean, sizeof(st->cachedLyricClean), st->lyrCur);
+            int32_t el = 0;
+            if (applyWordTimings(st->cachedLyricClean, st->snap.lyricWords, st->lyrCur, el) == 1) {
+                int32_t rawAge = (int32_t)(nowMs - st->snap.lyricWordsRecvMs);
+                uint32_t age = (st->snap.isPlaying && rawAge > 0) ? min((uint32_t)rawAge, 2000u) : 0u;
+                st->wordClockMs = (float)el + (float)age;
+                st->seenWordsVer = st->snap.lyricWordsVersion;
+            } else {
+                st->wordClockMs = 0.0f;
+            }
             lyricAnimStartMs = nowMs;
+            forceDraw = true;
+        } else if (st->snap.lyricWordsVersion != st->seenWordsVer) {
+            st->seenWordsVer = st->snap.lyricWordsVersion;
+            int32_t el = 0;
+            int rc = applyWordTimings(st->cachedLyricClean, st->snap.lyricWords, st->lyrCur, el);
+            if (rc == 1) {
+                int32_t rawAge = (int32_t)(nowMs - st->snap.lyricWordsRecvMs);
+                uint32_t age = (st->snap.isPlaying && rawAge > 0) ? min((uint32_t)rawAge, 2000u) : 0u;
+                st->wordClockMs = (float)el + (float)age;
+                forceDraw = true;
+            } else if (rc == 0) {
+                forceDraw = true;
+            }
         }
 
         // Hitung posisi playback halus 60 FPS
@@ -1626,6 +1897,10 @@ void runProtoMusic() {
             lyricBlend = lyrTarget;
         }
         if (lyricBlend > 0.01f && (nowMs - lyricAnimStartMs) <= LYRIC_ANIM_MS + 20) animating = true;
+        if (lyricBlend > 0.01f && st->lyrCur.hasWordSync && st->snap.isPlaying &&
+            st->wordClockMs <= (float)st->lyrCur.totalDurMs + 140.0f) {
+            animating = true;
+        }
         if (lyricBlend < 0.99f && (st->mTitle.scrolls || st->mArtist.scrolls)) animating = true;
 
         if (useWaveRing) {
@@ -1729,12 +2004,24 @@ void runProtoMusic() {
         float lyrVis = smoothstep(lyricBlend);
         if (lyrVis > 0.01f) {
             float lt = clampf((float)(nowMs - lyricAnimStartMs) / (float)LYRIC_ANIM_MS, 0.0f, 1.0f);
-            float le = 1.0f - (1.0f - lt) * (1.0f - lt) * (1.0f - lt); // ease-out cubic
+            float lu = 1.0f - lt;
+            float le = 1.0f - lu * lu * lu * lu; // ease-out quart: meluncur halus tanpa hentakan
+            float lFade = smoothstep(lt);
             float enterSlide = 6.0f * (1.0f - lyrVis);
             if (lt < 1.0f && st->lyrOld.count > 0) {
-                drawNeatLyrics(s, st->lyrOld, -10.0f * le + enterSlide, lyrVis * (1.0f - le));
+                // Baris lama menghilang sedikit lebih cepat saat mode word-sync agar ruang bersih untuk kata baru
+                float oldFade = st->lyrCur.hasWordSync ? smoothstep(clampf(lt * 1.65f, 0.0f, 1.0f)) : lFade;
+                if (oldFade < 0.995f) {
+                    drawNeatLyrics(s, st->lyrOld, -12.0f * le + enterSlide, lyrVis * (1.0f - oldFade),
+                                   (float)st->lyrOld.totalDurMs + 1000.0f);
+                }
             }
-            drawNeatLyrics(s, st->lyrCur, 10.0f * (1.0f - le) + enterSlide, lyrVis * le);
+            if (st->lyrCur.hasWordSync) {
+                // Tiap kata sudah punya animasi naik lembut sendiri dari bawah ke atas!
+                drawNeatLyrics(s, st->lyrCur, enterSlide, lyrVis, st->wordClockMs);
+            } else {
+                drawNeatLyrics(s, st->lyrCur, 12.0f * (1.0f - le) + enterSlide, lyrVis * lFade, st->wordClockMs);
+            }
         }
 
         // 9. Waktu lagu (m:ss/m:ss) di atas dome kaca — pakai timeW yang sudah di-cache
